@@ -1,0 +1,14 @@
+[workspace]
+resolver = "3"
+members = ["crates/common", "crates/agent", "crates/controller", "crates/proxy", "crates/cli", "crates/checker"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+
+[workspace.dependencies]
+common = { path = "crates/common" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }

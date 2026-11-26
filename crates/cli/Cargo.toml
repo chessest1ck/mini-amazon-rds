@@ -1,0 +1,12 @@
+[package]
+name = "minirds"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "minirds"
+path = "src/main.rs"
+
+[dependencies]
+common = { workspace = true }
