@@ -74,7 +74,7 @@ INIT
         wipe_pgdata
         exit 1
       fi
-      # Do not inherit the source's sync settings; keep archiving off-standby-safe.
+      # Clear inherited sync settings so the clone cannot block on the source's standbys.
       echo "synchronous_standby_names = ''" >> "$PGDATA/postgresql.auto.conf"
       echo "cluster_name = '${INSTANCE}'" >> "$PGDATA/postgresql.auto.conf"
       chown -R postgres:postgres "$PGDATA"
@@ -83,13 +83,23 @@ INIT
       : "${MINIRDS_RESTORE_PREFIX:?MINIRDS_RESTORE_PREFIX required}"
       mkdir -p "$PGDATA"; chown postgres:postgres "$PGDATA"; chmod 0700 "$PGDATA"
       backup=LATEST
+      target=""
       if [ -n "${MINIRDS_RESTORE_TARGET:-}" ]; then
-        backup=$(gosu postgres env WALG_S3_PREFIX="$MINIRDS_RESTORE_PREFIX" wal-g backup-list --detail --json 2>/dev/null \
-          | jq -r --arg t "$MINIRDS_RESTORE_TARGET" \
-              'def ts: sub("\\.[0-9]+";"") | sub("\\+00:00$";"Z") | fromdateiso8601; [.[] | select((.finish_time | ts) <= ($t | ts))] | sort_by(.finish_time | ts) | last | .backup_name // empty' \
-          2>/dev/null || true)
+        if ! target=$(date -u -d "$MINIRDS_RESTORE_TARGET" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null); then
+          echo "cannot parse MINIRDS_RESTORE_TARGET: $MINIRDS_RESTORE_TARGET" >&2
+          exit 1
+        fi
+        if ! list=$(gosu postgres env WALG_S3_PREFIX="$MINIRDS_RESTORE_PREFIX" wal-g backup-list --detail --json); then
+          echo "wal-g backup-list failed" >&2
+          exit 1
+        fi
+        if ! backup=$(printf '%s' "$list" | jq -r --arg t "$target" \
+              'def ts: sub("\\.[0-9]+";"") | sub("\\+00:00$";"Z") | fromdateiso8601; [.[] | select((.finish_time | ts) <= ($t | ts))] | sort_by(.finish_time | ts) | last | .backup_name // empty'); then
+          echo "failed to parse wal-g backup-list output" >&2
+          exit 1
+        fi
         if [ -z "$backup" ]; then
-          echo "no backup finished before $MINIRDS_RESTORE_TARGET" >&2
+          echo "no backup finished before $target" >&2
           exit 1
         fi
       fi
@@ -101,9 +111,10 @@ INIT
       touch "$PGDATA/recovery.signal"
       {
         echo "restore_command = 'WALG_S3_PREFIX=$MINIRDS_RESTORE_PREFIX wal-g wal-fetch %f %p'"
-        [ -n "${MINIRDS_RESTORE_TARGET:-}" ] && echo "recovery_target_time = '$MINIRDS_RESTORE_TARGET'"
+        if [ -n "$target" ]; then t_pg="${target%Z}"; echo "recovery_target_time = '${t_pg/T/ }+00'"; fi
         echo "recovery_target_action = 'promote'"
         echo "synchronous_standby_names = ''"
+        echo "cluster_name = '${INSTANCE}'"
       } >> "$PGDATA/postgresql.auto.conf"
       chown -R postgres:postgres "$PGDATA"
       ;;
