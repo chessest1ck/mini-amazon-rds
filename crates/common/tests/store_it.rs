@@ -1,6 +1,9 @@
 use common::store::Store;
 use common::{ClusterSpec, ReplicationMode};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 async fn store() -> Store {
     let eps: Vec<String> = std::env::var("MINIRDS_ETCD")
@@ -16,7 +19,8 @@ fn prefix() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    format!("/minirds-test/{n}/")
+    let c = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("/minirds-test/{}-{n}-{c}/", std::process::id())
 }
 
 fn spec(replicas: u32) -> ClusterSpec {
