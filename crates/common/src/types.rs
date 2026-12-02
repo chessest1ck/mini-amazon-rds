@@ -43,8 +43,19 @@ pub struct Member {
     pub host: HostId,
 }
 
+/// What the API reports as the cluster's current state.
+#[derive(Hash, Eq, PartialEq, Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClusterPhase {
+    Creating,
+    Available,
+    FailingOver,
+    Deleting,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Topology {
+    pub phase: ClusterPhase,
     pub epoch: u64,
     pub primary: Option<InstanceId>,
     pub members: Vec<Member>,
@@ -59,7 +70,13 @@ pub struct InstanceStatus {
     pub host: HostId,
     pub role: Role,
     pub db_reachable: bool,
-    pub lsn: u64,
+    /// WAL received and flushed to disk. Failover picks the replica with the
+    /// highest value. On a primary this is its current WAL position.
+    /// While the database is unreachable, the last known value is kept.
+    pub receive_lsn: u64,
+    /// WAL already applied, so visible to queries. Never above `receive_lsn`.
+    /// Not used to choose a failover candidate.
+    pub replay_lsn: u64,
     pub timeline: u32,
     pub epoch_seen: u64,
     pub upstream: Option<InstanceId>,
@@ -148,6 +165,50 @@ mod tests {
     fn mode_serializes_snake_case() {
         assert_eq!(serde_json::to_string(&ReplicationMode::Sync).unwrap(), "\"sync\"");
         assert_eq!(serde_json::to_string(&Role::Fenced).unwrap(), "\"fenced\"");
+    }
+
+    #[test]
+    fn cluster_phase_is_stored_in_topology() {
+        for (phase, name) in [
+            (ClusterPhase::Creating, "creating"),
+            (ClusterPhase::Available, "available"),
+            (ClusterPhase::FailingOver, "failing_over"),
+            (ClusterPhase::Deleting, "deleting"),
+        ] {
+            let topo = Topology {
+                phase,
+                epoch: 1,
+                primary: Some("orders-0".into()),
+                members: vec![Member { instance: "orders-0".into(), host: "host1".into() }],
+                sync_names: vec![],
+                writer_port: 6500,
+                next_ordinal: 1,
+            };
+            let v = serde_json::to_value(&topo).unwrap();
+            assert_eq!(v["phase"], name);
+            assert_eq!(serde_json::from_value::<Topology>(v).unwrap(), topo);
+        }
+    }
+
+    #[test]
+    fn status_keeps_receive_and_replay_lsn_apart() {
+        let status = InstanceStatus {
+            instance: "orders-1".into(),
+            host: "host2".into(),
+            role: Role::Replica,
+            db_reachable: true,
+            receive_lsn: 200,
+            replay_lsn: 150,
+            timeline: 1,
+            epoch_seen: 1,
+            upstream: Some("orders-0".into()),
+            reported_at: Utc::now(),
+        };
+        let v = serde_json::to_value(&status).unwrap();
+        assert_eq!(v["receive_lsn"], 200);
+        assert_eq!(v["replay_lsn"], 150);
+        assert!(v.get("lsn").is_none());
+        assert_eq!(serde_json::from_value::<InstanceStatus>(v).unwrap(), status);
     }
 
     #[test]
