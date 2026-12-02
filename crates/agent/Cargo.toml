@@ -1,0 +1,12 @@
+[package]
+name = "minirds-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "minirds-agent"
+path = "src/main.rs"
+
+[dependencies]
+common = { workspace = true }
