@@ -195,10 +195,10 @@ async fn read_line(s: &mut TcpStream) -> Option<String> {
 async fn wait_greeting(port: u16, want: &str, within: Duration) -> TcpStream {
     let end = Instant::now() + within;
     loop {
-        if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)).await {
-            if read_line(&mut s).await.as_deref() == Some(want) {
-                return s;
-            }
+        if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)).await
+            && read_line(&mut s).await.as_deref() == Some(want)
+        {
+            return s;
         }
         assert!(Instant::now() < end, "never reached {want} on port {port}");
         tokio::time::sleep(Duration::from_millis(100)).await;
