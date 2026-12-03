@@ -2,58 +2,14 @@
 # Manual replication smoke test for minirds/postgres:17 (no controller needed).
 set -euo pipefail
 
-IMAGE="${IMAGE:-minirds/postgres:17}"
-NET=minirds
+LABEL="SMOKE"
+. "$(dirname "$0")/smoke_lib.sh"
 ALL=(smoke-1 smoke-2 smoke-3 smoke-4)
 
-cleanup() {
-  local c
-  for c in "${ALL[@]}"; do
-    docker rm -fv "$c" >/dev/null 2>&1 || true
-    docker volume rm -f "${c}-data" >/dev/null 2>&1 || true
-  done
-}
+cleanup() { rm_pg "${ALL[@]}"; }
 trap cleanup EXIT
 cleanup
-docker network inspect "$NET" >/dev/null 2>&1 || docker network create "$NET" >/dev/null
-
-fail() { echo "SMOKE FAIL: $*" >&2; exit 1; }
-
-q() { # q <container> <sql>
-  docker exec -u postgres -e PGPASSWORD=postgres "$1" psql -h 127.0.0.1 -U postgres -d postgres -Atq -c "$2"
-}
-
-run_pg() { # run_pg <name> <role> [extra -e args...]
-  local name=$1 role=$2; shift 2
-  docker run -d --name "$name" --network "$NET" -v "${name}-data:/var/lib/postgresql/data" \
-    -e POSTGRES_PASSWORD=postgres -e MINIRDS_ROLE="$role" -e MINIRDS_INSTANCE="$name" \
-    -e AWS_ACCESS_KEY_ID=minioadmin -e AWS_SECRET_ACCESS_KEY=minioadmin \
-    -e AWS_ENDPOINT=http://minio:9000 -e AWS_S3_FORCE_PATH_STYLE=true -e AWS_REGION=us-east-1 \
-    "$@" "$IMAGE" >/dev/null
-}
-
-wait_ready() { # wait_ready <container>
-  local i
-  for i in $(seq 1 90); do
-    if [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" != true ]; then
-      docker logs "$1" >&2 || true; fail "$1 exited"
-    fi
-    if q "$1" 'select 1' >/dev/null 2>&1; then return 0; fi
-    sleep 1
-  done
-  docker logs "$1" >&2 || true
-  fail "$1 not ready"
-}
-
-wait_eq() { # wait_eq <container> <sql> <expected> <desc>
-  local i got=""
-  for i in $(seq 1 60); do
-    got=$(q "$1" "$2" 2>/dev/null || true)
-    [ "$got" = "$3" ] && return 0
-    sleep 1
-  done
-  fail "$4: expected '$3', got '$got'"
-}
+ensure_network
 
 echo "== primary smoke-1"
 run_pg smoke-1 primary

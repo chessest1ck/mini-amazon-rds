@@ -70,6 +70,26 @@ pub fn failover_lock(c: &str) -> String {
     format!("/minirds/locks/failover/{c}")
 }
 
+/// A key under `CLUSTERS_PREFIX`, taken apart. The inverse of the builders above.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ClusterKey<'a> {
+    Spec(&'a str),
+    Topology(&'a str),
+    /// cluster, instance
+    Status(&'a str, &'a str),
+}
+
+/// `None` for a key of any other shape.
+pub fn parse_cluster_key(key: &str) -> Option<ClusterKey<'_>> {
+    let (c, rest) = key.strip_prefix(CLUSTERS_PREFIX)?.split_once('/')?;
+    match rest.split_once('/') {
+        None if rest == "spec" => Some(ClusterKey::Spec(c)),
+        None if rest == "topology" => Some(ClusterKey::Topology(c)),
+        Some(("status", i)) if !i.contains('/') => Some(ClusterKey::Status(c, i)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,6 +120,19 @@ mod tests {
         // A prefix for host h1 must not match host h10.
         assert!(!command("h10", "x-0").starts_with(&commands_prefix("h1")));
         assert!(command("h1", "x-0").starts_with(&commands_prefix("h1")));
+    }
+
+    #[test]
+    fn parse_cluster_key_inverts_the_builders() {
+        assert_eq!(parse_cluster_key(&spec("orders")), Some(ClusterKey::Spec("orders")));
+        assert_eq!(parse_cluster_key(&topology("orders")), Some(ClusterKey::Topology("orders")));
+        assert_eq!(
+            parse_cluster_key(&status("orders", "orders-2")),
+            Some(ClusterKey::Status("orders", "orders-2"))
+        );
+        for other in ["/minirds/clusters/zzz", "/minirds/clusters/c/x/y", "/minirds/clusters/c/status/a/b", LEADER] {
+            assert_eq!(parse_cluster_key(other), None, "{other}");
+        }
     }
 
     #[test]

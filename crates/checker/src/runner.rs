@@ -1,6 +1,6 @@
 //! The two commands: `write` (insert sequential ids, record acks) and `verify`.
 
-use crate::ackfile::read_acks;
+use crate::ackfile::{open_for_append, read_acks};
 use crate::analyze::{Ack, Report, analyze};
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
@@ -9,6 +9,7 @@ use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use tokio::time::{sleep, timeout};
+use tokio_postgres::types::Type;
 use tokio_postgres::{Client, NoTls};
 
 const OP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -69,25 +70,7 @@ pub struct WriteSummary {
 pub async fn write(dsn: &str, duration: Duration, out: &Path) -> Result<WriteSummary> {
     let deadline = Instant::now() + duration;
 
-    let mut file_max = 0;
-    let mut open = std::fs::OpenOptions::new();
-    open.create(true).append(true);
-    let mut needs_newline = false;
-    if out.exists() {
-        let prev = read_acks(out)?;
-        file_max = prev.acks.iter().map(|a| a.id).max().unwrap_or(0);
-        needs_newline = prev.needs_newline;
-        // Drop a truncated last line so new lines do not glue onto it.
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(out)
-            .and_then(|f| f.set_len(prev.valid_len))
-            .with_context(|| format!("truncating {}", out.display()))?;
-    }
-    let mut file = open.open(out).with_context(|| format!("opening {}", out.display()))?;
-    if needs_newline {
-        file.write_all(b"\n")?;
-    }
+    let (mut file, file_max) = open_for_append(out)?;
 
     let (client, table_max) = loop {
         match setup(dsn).await {
@@ -120,11 +103,14 @@ pub async fn write(dsn: &str, duration: Duration, out: &Path) -> Result<WriteSum
         let sent_at = Utc::now();
         let res = timeout(
             OP_TIMEOUT,
-            c.execute("INSERT INTO checks (id, t) VALUES ($1, now())", &[&(id as i64)]),
+            // One round trip: `execute` would prepare again for every row.
+            c.query_typed("INSERT INTO checks (id, t) VALUES ($1, now())", &[(&(id as i64), Type::INT8)]),
         )
-        .await;
+        .await
+        .map_err(|_| "timed out".to_string())
+        .and_then(|r| r.map_err(|e| e.to_string()));
         match res {
-            Ok(Ok(_)) => {
+            Ok(_) => {
                 let ack = Ack { id, sent_at, acked_at: Utc::now() };
                 let mut line = serde_json::to_string(&ack)?;
                 line.push('\n');
@@ -133,15 +119,10 @@ pub async fn write(dsn: &str, duration: Duration, out: &Path) -> Result<WriteSum
                 summary.acked += 1;
                 client = Some(c);
             }
-            Ok(Err(e)) => {
-                eprintln!("insert {id} failed: {e}");
+            Err(why) => {
+                eprintln!("insert {id} failed: {why}");
                 summary.failed += 1;
                 sleep(RETRY_EVERY).await; // client dropped: next round reconnects
-            }
-            Err(_) => {
-                eprintln!("insert {id} timed out");
-                summary.failed += 1;
-                sleep(RETRY_EVERY).await;
             }
         }
     }

@@ -4,8 +4,8 @@
 # `sleep` containers as the other instance and as the "host agents".
 set -euo pipefail
 
-IMAGE="${IMAGE:-minirds/postgres:17}"
-NET=minirds
+LABEL="FAULTS SMOKE"
+. "$(dirname "$0")/smoke_lib.sh"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 F="$HERE/faults"
 C="smokefault${RANDOM}${RANDOM}"
@@ -14,22 +14,20 @@ NOPRIM="${C}n" # primary null (abort case)
 P0="$C-0" P1="$C-1" H1="$C-h1" H2="$C-h2"
 CONTAINERS=("$P0" "$P1" "$H1" "$H2")
 
-fail() { echo "FAULTS SMOKE FAIL: $*" >&2; exit 1; }
+OUT=$(mktemp)
+
 ctl() { docker exec etcd1 etcdctl --command-timeout=5s "$@"; }
 
 cleanup() {
-  local c
-  for c in "${CONTAINERS[@]}"; do
-    docker rm -fv "$c" >/dev/null 2>&1 || true
-  done
-  docker volume rm -f "${P0}-data" >/dev/null 2>&1 || true
+  rm_pg "${CONTAINERS[@]}"
+  rm -f "$OUT"
   ctl del --prefix "/minirds/clusters/$C/" >/dev/null 2>&1 || true
   ctl del --prefix "/minirds/clusters/$B/" >/dev/null 2>&1 || true
   ctl del --prefix "/minirds/clusters/$NOPRIM/" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
-docker network inspect "$NET" >/dev/null 2>&1 || docker network create "$NET" >/dev/null
+ensure_network
 
 put_topology() { # put_topology <cluster> <primary-or-null> [members-json]
   local cl=$1 primary=$2 members=${3:-}
@@ -44,16 +42,9 @@ put_topology() { # put_topology <cluster> <primary-or-null> [members-json]
 for h in "$H1" "$H2" "$P1"; do
   docker run -d --name "$h" --network "$NET" --entrypoint sleep "$IMAGE" infinity >/dev/null
 done
-docker run -d --name "$P0" --network "$NET" -v "${P0}-data:/var/lib/postgresql/data" \
-  -e POSTGRES_PASSWORD=postgres -e MINIRDS_ROLE=primary -e MINIRDS_INSTANCE="$P0" "$IMAGE" >/dev/null
+run_pg "$P0" primary
 put_topology "$C" "$P0"
-# The official entrypoint runs a temporary socket-only server first: ask over TCP.
-for i in $(seq 1 90); do
-  docker exec -u postgres -e PGPASSWORD=postgres "$P0" psql -h 127.0.0.1 -U postgres -Atqc 'select 1' >/dev/null 2>&1 && break
-  [ "$(docker inspect -f '{{.State.Running}}' "$P0")" = true ] || { docker logs "$P0" >&2; fail "$P0 exited"; }
-  [ "$i" -lt 90 ] || fail "$P0 never accepted connections"
-  sleep 1
-done
+wait_ready "$P0"
 
 # --- helpers -------------------------------------------------------------
 LINE_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z'
@@ -87,11 +78,11 @@ expect_abort() { # expect_abort <script> <args...>: exit 1, no stdout, nothing c
 
 # --- pause ---------------------------------------------------------------
 echo "== pause"
-"$F/pause_primary.sh" "$C" 3 >"$HERE/.pause.$$" 2>/dev/null &
+"$F/pause_primary.sh" "$C" 3 >"$OUT" 2>/dev/null &
 PID=$!
 wait_for 5 paused "$P0" || fail "pause_primary did not pause $P0"
 wait "$PID" || fail "pause_primary failed"
-out=$(cat "$HERE/.pause.$$"); rm -f "$HERE/.pause.$$"
+out=$(cat "$OUT")
 expect_line "$out" pause "$C" "$P0" "$H1"
 paused "$P0" && fail "$P0 still paused after the pause time"
 

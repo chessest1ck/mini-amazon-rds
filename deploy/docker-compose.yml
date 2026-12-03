@@ -5,6 +5,9 @@ x-etcd: &etcd
   networks: [minirds]
   restart: unless-stopped
 
+x-etcd-env: &etcd-env
+  MINIRDS_ETCD: http://etcd1:2379,http://etcd2:2379,http://etcd3:2379
+
 x-rust: &rust
   build:
     context: ..
@@ -109,7 +112,7 @@ services:
       MINIRDS_HOST: host1
       MINIRDS_AGENT_URL: http://host1:7000
       MINIRDS_LISTEN: 0.0.0.0:7000
-      MINIRDS_ETCD: http://etcd1:2379,http://etcd2:2379,http://etcd3:2379
+      <<: *etcd-env
 
   host2:
     <<: *rust
@@ -120,7 +123,7 @@ services:
       MINIRDS_HOST: host2
       MINIRDS_AGENT_URL: http://host2:7000
       MINIRDS_LISTEN: 0.0.0.0:7000
-      MINIRDS_ETCD: http://etcd1:2379,http://etcd2:2379,http://etcd3:2379
+      <<: *etcd-env
 
   host3:
     <<: *rust
@@ -131,7 +134,7 @@ services:
       MINIRDS_HOST: host3
       MINIRDS_AGENT_URL: http://host3:7000
       MINIRDS_LISTEN: 0.0.0.0:7000
-      MINIRDS_ETCD: http://etcd1:2379,http://etcd2:2379,http://etcd3:2379
+      <<: *etcd-env
 
   controller1:
     <<: *rust
@@ -140,7 +143,7 @@ services:
     ports: ["8080:8080"]
     environment:
       MINIRDS_LISTEN: 0.0.0.0:8080
-      MINIRDS_ETCD: http://etcd1:2379,http://etcd2:2379,http://etcd3:2379
+      <<: *etcd-env
       MINIRDS_S3_ENDPOINT: http://minio:9000
 
   controller2:
@@ -150,7 +153,7 @@ services:
     ports: ["8081:8081"]
     environment:
       MINIRDS_LISTEN: 0.0.0.0:8081
-      MINIRDS_ETCD: http://etcd1:2379,http://etcd2:2379,http://etcd3:2379
+      <<: *etcd-env
       MINIRDS_S3_ENDPOINT: http://minio:9000
 
   proxy:
@@ -159,5 +162,4 @@ services:
     command: ["minirds-proxy"]
     ports: ["6500-6599:6500-6599"]
     environment:
-      MINIRDS_ETCD: http://etcd1:2379,http://etcd2:2379,http://etcd3:2379
-      MINIRDS_PORT_RANGE: 6500-6599
+      <<: *etcd-env

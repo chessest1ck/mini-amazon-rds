@@ -1,18 +1,13 @@
 use anyhow::Result;
 use common::instance_addr;
-use common::store::Store;
+use common::store::{Store, endpoints_from_env};
 use minirds_proxy::server::{ProxyConfig, run};
 use std::sync::Arc;
 use std::time::Duration;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let eps: Vec<String> = std::env::var("MINIRDS_ETCD")
-        .unwrap_or_else(|_| "http://127.0.0.1:2379".into())
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .collect();
-    let store = Store::connect(&eps).await?;
+    let store = Store::connect(&endpoints_from_env()).await?;
     run(
         store,
         ProxyConfig {

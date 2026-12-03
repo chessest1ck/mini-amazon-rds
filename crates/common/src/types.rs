@@ -164,6 +164,11 @@ pub fn parse_lsn(s: &str) -> Option<u64> {
     Some(((hi as u64) << 32) | lo as u64)
 }
 
+/// The inverse of `parse_lsn`.
+pub fn format_lsn(v: u64) -> String {
+    format!("{:X}/{:X}", v >> 32, v & 0xFFFF_FFFF)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,6 +307,8 @@ mod tests {
     #[test]
     fn parse_lsn_works() {
         assert_eq!(parse_lsn("16/B374D848"), Some(0x16_B374D848));
+        assert_eq!(format_lsn(0x16_B374D848), "16/B374D848");
+        assert_eq!(format_lsn(0), "0/0");
         assert_eq!(parse_lsn("x"), None);
         assert_eq!(parse_lsn("0/0"), Some(0));
         assert_eq!(parse_lsn("1/2/3"), None);
