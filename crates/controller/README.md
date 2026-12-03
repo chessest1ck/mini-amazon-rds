@@ -6,8 +6,8 @@ reconciler that only observes. There is no failover and no agent commands yet.
 
 ## Run it
 
-Prerequisites: Rust (1.98+), Docker, and `protoc` (`brew install protobuf` on macOS;
-`etcd-client` needs it to build).
+Prerequisites: Rust (1.98+), Docker, and `protoc`. `etcd-client` needs `protoc` to build,
+so `cargo run` fails without it. See the root README for install commands.
 
 From the repository root:
 
