@@ -12,11 +12,12 @@ Prerequisites: Rust (1.98+), Docker, and `protoc` (`brew install protobuf` on ma
 From the repository root:
 
 ```sh
-# 1. Start etcd (single node, dev placeholder; see deploy/docker-compose.yml)
-docker compose -f deploy/docker-compose.yml up -d etcd
+# 1. Start the 3-node etcd from deploy/docker-compose.yml (create the network once)
+docker network create minirds
+docker compose -f deploy/docker-compose.yml up -d etcd1 etcd2 etcd3
 
 # 2. Run the controller
-ETCD_ENDPOINTS=http://127.0.0.1:2379 LISTEN_ADDR=127.0.0.1:8080 \
+MINIRDS_ETCD=http://127.0.0.1:2379 MINIRDS_LISTEN=127.0.0.1:8080 \
   cargo run -p minirds-controller
 ```
 
@@ -24,8 +25,8 @@ Configuration (environment variables):
 
 | Variable         | Default                 | Meaning                                              |
 | ---------------- | ----------------------- | ---------------------------------------------------- |
-| `ETCD_ENDPOINTS` | `http://127.0.0.1:2379` | Comma-separated etcd endpoints                       |
-| `LISTEN_ADDR`    | `127.0.0.1:8080`        | Address for the HTTP API                             |
+| `MINIRDS_ETCD`   | `http://127.0.0.1:2379` | Comma-separated etcd endpoints                       |
+| `MINIRDS_LISTEN` | `127.0.0.1:8080`        | Address for the HTTP API                             |
 | `RUST_LOG`       | `info`                  | Log filter, e.g. `RUST_LOG=debug`                    |
 
 ## Try it with curl
@@ -63,7 +64,7 @@ Responses are flat and use the same field names as the request:
 ## Inspect etcd directly
 
 ```sh
-docker compose -f deploy/docker-compose.yml exec etcd etcdctl get --prefix /minirds/
+docker compose -f deploy/docker-compose.yml exec etcd1 etcdctl get --prefix /minirds/
 ```
 
 Key layout (defined only in `crates/common/src/keys.rs`):
