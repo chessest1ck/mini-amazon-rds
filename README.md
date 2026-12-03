@@ -1,5 +1,23 @@
 # mini-amazon-rds
 
+## Prerequisites
+
+- **Docker** with the `docker compose` plugin. Everything in `deploy/` runs in containers.
+- **Rust 1.98 or newer**, only if you build with `cargo` on your own machine.
+- **protoc** (protobuf compiler), only if you build with `cargo` on your own machine.
+  `etcd-client` compiles its protobuf code with `protoc` during `cargo build`, and the
+  build fails without it.
+  - macOS: `brew install protobuf`
+  - Debian or Ubuntu: `sudo apt install protobuf-compiler libprotobuf-dev`
+
+  The Docker images in `deploy/` install these for you, so you only need them locally.
+
+Check that the tools are there before you start:
+
+```sh
+docker compose version && protoc --version && cargo --version
+```
+
 ## Getting started
 
 ```sh
