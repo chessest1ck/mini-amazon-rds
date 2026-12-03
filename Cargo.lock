@@ -1103,6 +1103,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "common",
+ "etcd-client",
  "serde_json",
  "tokio",
 ]

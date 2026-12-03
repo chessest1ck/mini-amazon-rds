@@ -368,3 +368,30 @@ async fn fails_closed_when_etcd_is_unreachable() {
     assert_eq!(greeting(env.port).await, None);
     assert_eq!(a.conns.load(Ordering::SeqCst), before, "backend dialed while stale");
 }
+
+async fn put_raw(key: &str, bytes: &str) {
+    let mut c = etcd_client::Client::connect([etcd_ep()], None).await.unwrap();
+    c.put(key, bytes, None).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore]
+async fn malformed_keys_do_not_block_other_clusters() {
+    let env = start(&etcd_ep(), FRESH).await;
+    let other = format!("{}x", env.cluster);
+    let _other_cleanup = Cleanup { ep: etcd_ep(), prefix: keys::cluster_prefix(&other) };
+    let a = backend("a").await;
+    env.register("a", &a);
+    // not JSON at all: another cluster's topology, and spec + status of this one
+    put_raw(&keys::topology(&other), "this is {not json").await;
+    put_raw(&keys::spec(&env.cluster), "\u{1}\u{2} garbage").await;
+    put_raw(&keys::status(&env.cluster, "zz-9"), "<<<").await;
+    env.status("a", Role::Primary, 1, 10).await;
+    env.topo(1, Some("a"), ClusterPhase::Available, env.port).await;
+    let mut s = wait_greeting(env.port, "a", Duration::from_secs(5)).await;
+    echo(&mut s).await;
+    // still fine after several refreshes
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    echo(&mut s).await;
+    assert_eq!(greeting(env.port).await.as_deref(), Some("a"));
+}

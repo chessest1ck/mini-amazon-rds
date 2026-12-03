@@ -20,3 +20,4 @@ tokio = { workspace = true }
 
 [dev-dependencies]
 chrono = { workspace = true }
+etcd-client = { workspace = true }
