@@ -4,9 +4,10 @@
 //! clusters and their instance statuses. The watch only makes the loop react sooner;
 //! the timer means a missed watch event is caught on the next tick.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
-use common::{keys, Role};
+use common::{Role, keys};
 use etcd_client::{Client, WatchOptions, WatchStream};
 use tracing::{info, warn};
 
@@ -55,7 +56,10 @@ pub async fn run(client: Client) {
 async fn open_watch(client: &Client) -> Option<WatchStream> {
     let mut watch_client = client.watch_client();
     match watch_client
-        .watch(keys::CLUSTERS_PREFIX, Some(WatchOptions::new().with_prefix()))
+        .watch(
+            keys::CLUSTERS_PREFIX,
+            Some(WatchOptions::new().with_prefix()),
+        )
         .await
     {
         Ok(stream) => {
@@ -77,6 +81,15 @@ async fn reconcile_all(client: &Client) {
             return;
         }
     };
+    // Read once per pass. A status key existing does not mean its host is alive.
+    let live = match store::list_live_hosts(client).await {
+        Ok(h) => h,
+        Err(e) => {
+            warn!("reconcile: could not list live hosts: {e}");
+            return;
+        }
+    };
+    let live_ids: HashSet<&str> = live.iter().map(|h| h.host.as_str()).collect();
 
     for rec in clusters {
         let id = rec.spec.id.clone();
@@ -88,7 +101,10 @@ async fn reconcile_all(client: &Client) {
             }
         };
 
-        let reachable = statuses.iter().filter(|s| s.db_reachable).count();
+        let reachable = statuses
+            .iter()
+            .filter(|s| s.db_reachable && live_ids.contains(s.host.as_str()))
+            .count();
         let primary = statuses
             .iter()
             .find(|s| s.role == Role::Primary)
@@ -101,6 +117,7 @@ async fn reconcile_all(client: &Client) {
             deleting = rec.spec.deleting,
             desired_replicas = rec.spec.replicas,
             actual_instances = statuses.len(),
+            live_hosts = live.len(),
             reachable,
             primary = ?primary,
             "reconcile: desired vs actual (no actions)"
