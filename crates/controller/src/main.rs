@@ -1,6 +1,7 @@
 mod api;
 mod config;
 mod etcd;
+mod reconciler;
 mod store;
 
 use api::AppState;
@@ -33,6 +34,8 @@ async fn main() {
         }
     };
     info!("connected to etcd");
+
+    tokio::spawn(reconciler::run(client.clone()));
 
     let listener = match tokio::net::TcpListener::bind(cfg.listen_addr).await {
         Ok(l) => l,

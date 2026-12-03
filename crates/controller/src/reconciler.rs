@@ -1,0 +1,109 @@
+//! Reconciler skeleton. Step 1: observe and log desired vs actual state. It takes no actions yet.
+//!
+//! Design: level-triggered. Every wake-up (a watch event or the 5 s tick) re-reads all
+//! clusters and their instance statuses. The watch only makes the loop react sooner;
+//! the timer means a missed watch event is caught on the next tick.
+
+use std::time::Duration;
+
+use common::{keys, Role};
+use etcd_client::{Client, WatchOptions, WatchStream};
+use tracing::{info, warn};
+
+use crate::store;
+
+const TICK: Duration = Duration::from_secs(5);
+
+enum Wake {
+    Tick,
+    Event,
+    WatchBroken,
+}
+
+pub async fn run(client: Client) {
+    let mut tick = tokio::time::interval(TICK);
+    let mut watch: Option<WatchStream> = None;
+
+    loop {
+        if watch.is_none() {
+            watch = open_watch(&client).await;
+        }
+
+        let wake = match watch.as_mut() {
+            Some(stream) => tokio::select! {
+                _ = tick.tick() => Wake::Tick,
+                msg = stream.message() => match msg {
+                    Ok(Some(_)) => Wake::Event,
+                    Ok(None) => { warn!("watch stream ended"); Wake::WatchBroken }
+                    Err(e) => { warn!("watch error: {e}"); Wake::WatchBroken }
+                },
+            },
+            None => {
+                tick.tick().await;
+                Wake::Tick
+            }
+        };
+
+        if let Wake::WatchBroken = wake {
+            // Re-created at the top of the next loop. The timer keeps us going meanwhile.
+            watch = None;
+        }
+        reconcile_all(&client).await;
+    }
+}
+
+async fn open_watch(client: &Client) -> Option<WatchStream> {
+    let mut watch_client = client.watch_client();
+    match watch_client
+        .watch(keys::CLUSTERS_PREFIX, Some(WatchOptions::new().with_prefix()))
+        .await
+    {
+        Ok(stream) => {
+            info!(prefix = keys::CLUSTERS_PREFIX, "watching for changes");
+            Some(stream)
+        }
+        Err(e) => {
+            warn!("could not start watch: {e}");
+            None
+        }
+    }
+}
+
+async fn reconcile_all(client: &Client) {
+    let clusters = match store::list_clusters(client).await {
+        Ok(c) => c,
+        Err(e) => {
+            warn!("reconcile: could not list clusters: {e}");
+            return;
+        }
+    };
+
+    for rec in clusters {
+        let id = rec.spec.id.clone();
+        let statuses = match store::list_instance_status(client, &id).await {
+            Ok(s) => s,
+            Err(e) => {
+                warn!(cluster = %id, "reconcile: could not read instance status: {e}");
+                continue;
+            }
+        };
+
+        let reachable = statuses.iter().filter(|s| s.db_reachable).count();
+        let primary = statuses
+            .iter()
+            .find(|s| s.role == Role::Primary)
+            .map(|s| s.instance.as_str());
+
+        // Observe only. Actions (start/stop/failover) come in a later step.
+        info!(
+            cluster = %id,
+            phase = ?rec.phase,
+            deleting = rec.spec.deleting,
+            desired_replicas = rec.spec.replicas,
+            actual_instances = statuses.len(),
+            reachable,
+            primary = ?primary,
+            "reconcile: desired vs actual (no actions)"
+        );
+    }
+}
