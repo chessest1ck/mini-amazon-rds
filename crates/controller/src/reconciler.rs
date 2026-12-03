@@ -11,7 +11,7 @@ use common::{Role, keys};
 use etcd_client::{Client, WatchOptions, WatchStream};
 use tracing::{info, warn};
 
-use crate::store;
+use crate::{plan, store};
 
 const TICK: Duration = Duration::from_secs(5);
 
@@ -90,6 +90,13 @@ async fn reconcile_all(client: &Client) {
         }
     };
     let live_ids: HashSet<&str> = live.iter().map(|h| h.host.as_str()).collect();
+    let commands = match store::list_all_commands(client).await {
+        Ok(c) => c,
+        Err(e) => {
+            warn!("reconcile: could not list commands: {e}");
+            return;
+        }
+    };
 
     for rec in clusters {
         let id = rec.spec.id.clone();
@@ -110,7 +117,6 @@ async fn reconcile_all(client: &Client) {
             .find(|s| s.role == Role::Primary)
             .map(|s| s.instance.as_str());
 
-        // Observe only. Actions (start/stop/failover) come in a later step.
         info!(
             cluster = %id,
             phase = ?rec.phase,
@@ -120,7 +126,36 @@ async fn reconcile_all(client: &Client) {
             live_hosts = live.len(),
             reachable,
             primary = ?primary,
-            "reconcile: desired vs actual (no actions)"
+            "reconcile: desired vs actual"
         );
+
+        let (topo, rev) = match store::get_topology(client, &id).await {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                warn!(cluster = %id, "reconcile: spec has no topology; skipping");
+                continue;
+            }
+            Err(e) => {
+                warn!(cluster = %id, "reconcile: could not read topology: {e}");
+                continue;
+            }
+        };
+
+        let plan = plan::plan(&rec.spec, &topo, &statuses, &live, &commands);
+        if !plan.changed {
+            continue;
+        }
+        match store::apply_plan(client, &id, rev, &plan).await {
+            Ok(true) => info!(
+                cluster = %id,
+                phase = ?plan.topology.phase,
+                commands = plan.commands.len(),
+                deletes = plan.delete_keys.len(),
+                "reconcile: applied plan"
+            ),
+            // The topology changed after we read it. The next tick plans again from fresh data.
+            Ok(false) => info!(cluster = %id, "reconcile: topology changed; retrying next tick"),
+            Err(e) => warn!(cluster = %id, "reconcile: could not apply plan: {e}"),
+        }
     }
 }

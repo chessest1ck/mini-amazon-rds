@@ -3,10 +3,12 @@
 //! A cluster is two controller-visible keys: `spec` (what the user asked for) and
 //! `topology` (controller-owned state; its `phase` field is the cluster's phase).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use common::{AgentCommand, ClusterPhase, ClusterSpec, HostInfo, InstanceStatus, Topology, keys};
 use etcd_client::{Client, Compare, CompareOp, GetOptions, KeyValue, Txn, TxnOp, TxnOpResponse};
+
+use crate::plan::Plan;
 
 /// `writer_port` stays 0 (unassigned) until the proxy's port is decided.
 const WRITER_PORT_UNASSIGNED: u16 = 0;
@@ -225,6 +227,47 @@ pub async fn list_all_commands(client: &Client) -> Result<Vec<(String, AgentComm
             Ok((key, cmd))
         })
         .collect()
+}
+
+/// Apply a plan in one transaction. The topology's `mod_revision` is compared first, so a
+/// plan made from an older topology cannot overwrite a newer one. Returns `false` when that
+/// comparison fails; the caller retries on the next tick.
+///
+/// Deletes use the exact keys from the plan, never a prefix. A key is never both put and
+/// deleted in the same transaction, because etcd rejects duplicate keys in one transaction.
+/// For a cluster being removed, the topology is deleted under the same guard that protects
+/// its writes: if the topology changed after we read it, the delete fails too.
+pub async fn apply_plan(
+    client: &Client,
+    cluster: &str,
+    topo_rev: i64,
+    plan: &Plan,
+) -> Result<bool, StoreError> {
+    let mut kv = client.kv_client();
+    let topo_key = keys::topology(cluster);
+    let deletes: BTreeSet<&str> = plan.delete_keys.iter().map(String::as_str).collect();
+
+    let mut ops = Vec::new();
+    if !deletes.contains(topo_key.as_str()) {
+        ops.push(TxnOp::put(
+            topo_key.clone(),
+            serde_json::to_vec(&plan.topology)?,
+            None,
+        ));
+    }
+    for (key, cmd) in &plan.commands {
+        if !deletes.contains(key.as_str()) {
+            ops.push(TxnOp::put(key.clone(), serde_json::to_vec(cmd)?, None));
+        }
+    }
+    for key in &deletes {
+        ops.push(TxnOp::delete(key.to_string(), None));
+    }
+
+    let txn = Txn::new()
+        .when([Compare::mod_revision(topo_key, CompareOp::Equal, topo_rev)])
+        .and_then(ops);
+    Ok(kv.txn(txn).await?.succeeded())
 }
 
 /// Soft delete: set `spec.deleting = true` and `topology.phase = Deleting`. The reconciler
