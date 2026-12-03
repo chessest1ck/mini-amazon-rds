@@ -1,0 +1,172 @@
+//! HTTP API for clusters. Handlers validate input and map store outcomes to status codes;
+//! all etcd work is in `store`.
+//!
+//! Requests and responses use the same flat field names (`name`, `replicas`, ...).
+//!
+//! - POST   /clusters          {name, replicas} -> 202 ClusterView
+//! - GET    /clusters                           -> 200 [ClusterView]
+//! - GET    /clusters/{name}                    -> 200 ClusterView | 404
+//! - DELETE /clusters/{name}                    -> 202 ClusterView | 404
+
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use common::{ClusterPhase, ClusterSpec, ReplicationMode, RestoreSource, valid_cluster_id};
+use etcd_client::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tracing::error;
+
+use crate::store::{self, ClusterRecord, CreateOutcome, DeleteOutcome};
+
+/// `replicas` counts standby replicas and does not include the primary. The largest
+/// allowed value keeps the total at five instances (one primary plus four replicas).
+pub const MAX_REPLICAS: u32 = 4;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub etcd: Client,
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/clusters", post(create_cluster).get(list_clusters))
+        .route("/clusters/{name}", get(get_cluster).delete(delete_cluster))
+        .with_state(state)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateClusterRequest {
+    pub name: String,
+    pub replicas: u32,
+}
+
+/// Response shape for one cluster. Field names match the create request.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ClusterView {
+    pub name: String,
+    pub replicas: u32,
+    pub mode: ReplicationMode,
+    pub restore: Option<RestoreSource>,
+    pub deleting: bool,
+    pub phase: Option<ClusterPhase>,
+}
+
+impl From<ClusterRecord> for ClusterView {
+    fn from(r: ClusterRecord) -> Self {
+        let ClusterSpec { id, replicas, mode, restore, deleting } = r.spec;
+        Self { name: id, replicas, mode, restore, deleting, phase: r.phase }
+    }
+}
+
+#[derive(Debug)]
+pub enum ApiError {
+    BadRequest(String),
+    NotFound,
+    Conflict(String),
+    Internal,
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let (status, msg) = match self {
+            ApiError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
+            ApiError::NotFound => (StatusCode::NOT_FOUND, "cluster not found".to_string()),
+            ApiError::Conflict(m) => (StatusCode::CONFLICT, m),
+            ApiError::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "internal error".to_string()),
+        };
+        (status, Json(json!({ "error": msg }))).into_response()
+    }
+}
+
+impl From<store::StoreError> for ApiError {
+    fn from(e: store::StoreError) -> Self {
+        // Details go to the log, not to the client.
+        error!("store error: {e}");
+        ApiError::Internal
+    }
+}
+
+fn check_name(name: &str) -> Result<(), ApiError> {
+    if valid_cluster_id(name) {
+        Ok(())
+    } else {
+        Err(ApiError::BadRequest(format!(
+            "invalid cluster name {name:?}: must match ^[a-z][a-z0-9-]{{2,30}}$"
+        )))
+    }
+}
+
+async fn create_cluster(
+    State(st): State<AppState>,
+    Json(req): Json<CreateClusterRequest>,
+) -> Result<Response, ApiError> {
+    check_name(&req.name)?;
+    if req.replicas > MAX_REPLICAS {
+        return Err(ApiError::BadRequest(format!(
+            "replicas must be between 0 and {MAX_REPLICAS} (standbys, not counting the primary)"
+        )));
+    }
+
+    let spec = ClusterSpec {
+        id: req.name.clone(),
+        replicas: req.replicas,
+        mode: ReplicationMode::Async,
+        restore: None,
+        deleting: false,
+    };
+
+    match store::create_cluster(&st.etcd, spec.clone()).await? {
+        CreateOutcome::Created(rec) => {
+            Ok((StatusCode::ACCEPTED, Json(ClusterView::from(rec))).into_response())
+        }
+        // Same request sent again: return what exists, so retries are safe.
+        CreateOutcome::Existing(rec) if rec.spec == spec => {
+            Ok((StatusCode::ACCEPTED, Json(ClusterView::from(rec))).into_response())
+        }
+        CreateOutcome::Existing(_) => Err(ApiError::Conflict(format!(
+            "cluster {:?} already exists with a different spec",
+            req.name
+        ))),
+    }
+}
+
+async fn list_clusters(State(st): State<AppState>) -> Result<Json<Vec<ClusterView>>, ApiError> {
+    let views = store::list_clusters(&st.etcd)
+        .await?
+        .into_iter()
+        .map(ClusterView::from)
+        .collect();
+    Ok(Json(views))
+}
+
+async fn get_cluster(
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<ClusterView>, ApiError> {
+    check_name(&name)?;
+    match store::get_cluster(&st.etcd, &name).await? {
+        Some(rec) => Ok(Json(ClusterView::from(rec))),
+        None => Err(ApiError::NotFound),
+    }
+}
+
+async fn delete_cluster(
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Response, ApiError> {
+    check_name(&name)?;
+    match store::mark_deleting(&st.etcd, &name).await? {
+        DeleteOutcome::Marked(rec) | DeleteOutcome::AlreadyDeleting(rec) => {
+            Ok((StatusCode::ACCEPTED, Json(ClusterView::from(rec))).into_response())
+        }
+        DeleteOutcome::NotFound => Err(ApiError::NotFound),
+        DeleteOutcome::Conflict => Err(ApiError::Conflict(
+            "cluster changed while deleting; retry".to_string(),
+        )),
+    }
+}

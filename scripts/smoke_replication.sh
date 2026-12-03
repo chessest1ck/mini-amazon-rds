@@ -1,75 +1,100 @@
 #!/usr/bin/env bash
-# Manual replication check for the minirds/postgres:17 image (TASKS.md Task 2).
-# Starts a primary and two replicas, checks streaming, sync quorum and a manual
-# failover, then prints SMOKE OK. Any mismatch exits non-zero.
+# Manual replication smoke test for minirds/postgres:17 (no controller needed).
 set -euo pipefail
 
-IMAGE=minirds/postgres:17
+IMAGE="${IMAGE:-minirds/postgres:17}"
 NET=minirds
-NAMES=(smoke-1 smoke-2 smoke-3)
+ALL=(smoke-1 smoke-2 smoke-3 smoke-4)
 
-# helpers
-cleanup() { docker rm -f "${NAMES[@]}" >/dev/null 2>&1 || true; }
+cleanup() {
+  local c
+  for c in "${ALL[@]}"; do
+    docker rm -fv "$c" >/dev/null 2>&1 || true
+    docker volume rm -f "${c}-data" >/dev/null 2>&1 || true
+  done
+}
 trap cleanup EXIT
+cleanup
+docker network inspect "$NET" >/dev/null 2>&1 || docker network create "$NET" >/dev/null
 
 fail() { echo "SMOKE FAIL: $*" >&2; exit 1; }
 
-psql_on() { local c=$1; shift; docker exec "$c" psql -U postgres -Atqc "$*"; }
+q() { # q <container> <sql>
+  docker exec -u postgres -e PGPASSWORD=postgres "$1" psql -h 127.0.0.1 -U postgres -d postgres -Atq -c "$2"
+}
 
-wait_for() {
-  local what=$1; shift
-  for _ in $(seq 30); do
-    if "$@" >/dev/null 2>&1; then return 0; fi
+run_pg() { # run_pg <name> <role> [extra -e args...]
+  local name=$1 role=$2; shift 2
+  docker run -d --name "$name" --network "$NET" -v "${name}-data:/var/lib/postgresql/data" \
+    -e POSTGRES_PASSWORD=postgres -e MINIRDS_ROLE="$role" -e MINIRDS_INSTANCE="$name" \
+    -e AWS_ACCESS_KEY_ID=minioadmin -e AWS_SECRET_ACCESS_KEY=minioadmin \
+    -e AWS_ENDPOINT=http://minio:9000 -e AWS_S3_FORCE_PATH_STYLE=true -e AWS_REGION=us-east-1 \
+    "$@" "$IMAGE" >/dev/null
+}
+
+wait_ready() { # wait_ready <container>
+  local i
+  for i in $(seq 1 90); do
+    if [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" != true ]; then
+      docker logs "$1" >&2 || true; fail "$1 exited"
+    fi
+    if q "$1" 'select 1' >/dev/null 2>&1; then return 0; fi
     sleep 1
   done
-  fail "timed out waiting for $what"
+  docker logs "$1" >&2 || true
+  fail "$1 not ready"
 }
 
-start() {
-  docker run -d --name "$1" --network "$NET" \
-    -e POSTGRES_PASSWORD=postgres \
-    -e MINIRDS_ROLE="$2" -e MINIRDS_INSTANCE="$1" -e MINIRDS_UPSTREAM="${3:-}" \
-    "$IMAGE" >/dev/null
+wait_eq() { # wait_eq <container> <sql> <expected> <desc>
+  local i got=""
+  for i in $(seq 1 60); do
+    got=$(q "$1" "$2" 2>/dev/null || true)
+    [ "$got" = "$3" ] && return 0
+    sleep 1
+  done
+  fail "$4: expected '$3', got '$got'"
 }
 
-accepts_tcp()     { docker exec "$1" pg_isready -h localhost -U postgres; }
-has_row()         { [ "$(psql_on "$1" "SELECT count(*) FROM t WHERE id = $2")" = 1 ]; }
-streaming_count() { [ "$(psql_on "$1" "SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming'")" = "$2" ]; }
-quorum_count()    { [ "$(psql_on "$1" "SELECT count(*) FROM pg_stat_replication WHERE sync_state = 'quorum'")" = "$2" ]; }
+echo "== primary smoke-1"
+run_pg smoke-1 primary
+wait_ready smoke-1
+q smoke-1 "create table smoke(id int primary key, v text)" >/dev/null
+q smoke-1 "insert into smoke values (1,'one')" >/dev/null
 
+echo "== replicas smoke-2, smoke-3"
+run_pg smoke-2 replica -e MINIRDS_UPSTREAM=smoke-1
+wait_ready smoke-2
+run_pg smoke-3 replica -e MINIRDS_UPSTREAM=smoke-1
+wait_ready smoke-3
+wait_eq smoke-2 "select v from smoke where id=1" one "row on smoke-2"
+wait_eq smoke-3 "select v from smoke where id=1" one "row on smoke-3"
+for r in smoke-2 smoke-3; do
+  got=$(q "$r" 'show synchronous_standby_names') || fail "cannot query $r"
+  [ -z "$got" ] || fail "$r inherited sync names: $got"
+done
 
-# tests
-docker network inspect "$NET" >/dev/null 2>&1 || docker network create "$NET" >/dev/null
-cleanup
+echo "== quorum sync"
+q smoke-1 "alter system set synchronous_standby_names='ANY 1 (\"smoke-2\",\"smoke-3\")'" >/dev/null
+q smoke-1 "select pg_reload_conf()" >/dev/null
+wait_eq smoke-1 "select count(*) from pg_stat_replication where sync_state='quorum'" 2 "quorum standbys"
+q smoke-1 "insert into smoke values (2,'two')" >/dev/null
+wait_eq smoke-3 "select v from smoke where id=2" two "sync insert on smoke-3"
 
-echo "1. start smoke-1 (primary) and smoke-2, smoke-3 (replicas)"
-start smoke-1 primary
-wait_for "smoke-1 to accept connections" accepts_tcp smoke-1
-start smoke-2 replica smoke-1
-start smoke-3 replica smoke-1
-wait_for "2 replicas streaming from smoke-1" streaming_count smoke-1 2
-
-echo "2. a row written on the primary reaches both replicas"
-psql_on smoke-1 "CREATE TABLE t (id int PRIMARY KEY, note text)"
-psql_on smoke-1 "INSERT INTO t VALUES (1, 'async')"
-wait_for "row 1 on smoke-2" has_row smoke-2 1
-wait_for "row 1 on smoke-3" has_row smoke-3 1
-
-echo "3. sync mode: both replicas show sync_state = quorum"
-psql_on smoke-1 "ALTER SYSTEM SET synchronous_standby_names = 'ANY 1 (\"smoke-2\",\"smoke-3\")'"
-psql_on smoke-1 "SELECT pg_reload_conf()" >/dev/null
-wait_for "quorum on both replicas" quorum_count smoke-1 2
-psql_on smoke-1 "INSERT INTO t VALUES (2, 'sync')"
-wait_for "row 2 on smoke-3" has_row smoke-3 2
-
-echo "4. failover: stop smoke-1, promote smoke-2, re-point smoke-3"
+echo "== failover smoke-1 -> smoke-2"
 docker stop smoke-1 >/dev/null
-[ "$(psql_on smoke-2 "SELECT pg_promote()")" = t ] || fail "pg_promote on smoke-2 returned false"
-[ "$(psql_on smoke-2 "SELECT pg_is_in_recovery()")" = f ] || fail "smoke-2 is still a standby"
-psql_on smoke-2 "SELECT pg_create_physical_replication_slot('slot_smoke_3')" >/dev/null
-psql_on smoke-3 "ALTER SYSTEM SET primary_conninfo = 'host=smoke-2 user=postgres password=postgres application_name=smoke-3'"
-psql_on smoke-3 "SELECT pg_reload_conf()" >/dev/null
-psql_on smoke-2 "INSERT INTO t VALUES (3, 'after failover')"
-wait_for "row 3 on smoke-3 (streaming from smoke-2)" has_row smoke-3 3
+q smoke-2 "select pg_promote()" >/dev/null
+wait_eq smoke-2 "select pg_is_in_recovery()" f "smoke-2 promoted"
+q smoke-2 "select pg_create_physical_replication_slot('slot_smoke_3')" >/dev/null
+q smoke-3 "alter system set primary_conninfo='host=smoke-2 port=5432 user=postgres password=postgres application_name=smoke-3'" >/dev/null
+q smoke-3 "select pg_reload_conf()" >/dev/null
+q smoke-2 "insert into smoke values (3,'three')" >/dev/null
+wait_eq smoke-3 "select v from smoke where id=3" three "post-failover insert on smoke-3"
+
+echo "== sync names rendering"
+docker rm -fv smoke-1 smoke-2 smoke-3 >/dev/null
+run_pg smoke-4 primary -e MINIRDS_SYNC_NAMES=smoke-2,smoke-3
+wait_ready smoke-4
+got=$(q smoke-4 "show synchronous_standby_names")
+[ "$got" = 'ANY 1 ("smoke-2","smoke-3")' ] || fail "sync names rendered as: $got"
 
 echo "SMOKE OK"
