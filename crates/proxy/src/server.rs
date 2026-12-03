@@ -3,10 +3,10 @@
 //! Rule: no byte may reach a backend that is not the primary of the epoch last
 //! read from etcd. So the proxy
 //!   * re-lists etcd on every watch event and every second,
-//!   * publishes per cluster `Some((epoch, primary))` only if `route` approves,
-//!   * drops a connection as soon as the published value differs from the one
-//!     it was admitted under, and re-checks it after dialing, before forwarding,
-//!   * fails closed (publishes `None` everywhere) when no list has succeeded
+//!   * publishes per cluster the recorded `(epoch, primary)` and whether `route` approves it,
+//!   * admits only routable ids, drops an open connection only when its id
+//!     changes, and re-checks after dialing, before forwarding,
+//!   * fails closed (publishes CLOSED everywhere) when no list has succeeded
 //!     for `stale_after`, measured from the start of the last good list.
 
 use crate::routing::{Route, route};
@@ -32,8 +32,24 @@ pub struct ProxyConfig {
     pub stale_after: Duration,
 }
 
-/// `Some((epoch, primary))` while clients may be sent to `primary`.
-type Published = Option<(u64, InstanceId)>;
+/// What the proxy currently knows about one cluster.
+///
+/// `id` is the recorded `(epoch, primary)`; it is `None` when there is no
+/// primary, the cluster is gone, its topology is unreadable, or the proxy is
+/// stale. `routable` additionally says the primary's own status confirms it is
+/// primary in this epoch. New connections need both. An open connection is
+/// dropped only when `id` changes: a status change is PostgreSQL's and the
+/// agent's business, a new epoch or primary is ours.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+struct Published {
+    id: Option<(u64, InstanceId)>,
+    routable: bool,
+}
+
+impl Published {
+    /// Nothing may be admitted and every open connection must go.
+    const CLOSED: Published = Published { id: None, routable: false };
+}
 
 type Senders = HashMap<ClusterId, Arc<watch::Sender<Published>>>;
 
@@ -73,7 +89,7 @@ fn set(tx: &watch::Sender<Published>, v: Published) {
 
 fn fail_closed(sh: &Shared) {
     for tx in sh.senders.values() {
-        set(tx, None);
+        set(tx, Published::CLOSED);
     }
 }
 
@@ -116,11 +132,13 @@ fn parse(kvs: Vec<(String, Vec<u8>)>) -> Parsed {
 }
 
 fn decide(topo: &Topology, statuses: Option<&HashMap<InstanceId, InstanceStatus>>) -> Published {
-    let primary = topo.primary.as_ref()?;
+    let Some(primary) = topo.primary.as_ref() else {
+        return Published::CLOSED;
+    };
     let st = statuses.and_then(|m| m.get(primary));
-    match route(topo, st) {
-        Route::To(_, epoch) => Some((epoch, primary.clone())),
-        Route::Refuse => None,
+    Published {
+        id: Some((topo.epoch, primary.clone())),
+        routable: matches!(route(topo, st), Route::To(..)),
     }
 }
 
@@ -140,7 +158,7 @@ impl State {
                 let tx = sh
                     .senders
                     .entry(c.clone())
-                    .or_insert_with(|| Arc::new(watch::channel(None).0));
+                    .or_insert_with(|| Arc::new(watch::channel(Published::CLOSED).0));
                 tx.subscribe()
             };
             if self.listeners.get(c).is_some_and(|l| l.port != topo.writer_port) {
@@ -166,7 +184,7 @@ impl State {
             let v = if self.listeners.contains_key(c) {
                 decide(topo, p.statuses.get(c))
             } else {
-                None
+                Published::CLOSED
             };
             if let Some(tx) = sh.senders.get(c) {
                 set(tx, v);
@@ -182,10 +200,10 @@ impl State {
             if p.bad_topo.contains(&c) {
                 // Keep the listener, refuse until the topology is readable again.
                 if let Some(tx) = sh.senders.get(&c) {
-                    set(tx, None);
+                    set(tx, Published::CLOSED);
                 }
             } else if let Some(tx) = sh.senders.remove(&c) {
-                set(&tx, None);
+                set(&tx, Published::CLOSED);
                 self.listeners.remove(&c);
             }
         }
@@ -224,14 +242,15 @@ impl State {
     }
 }
 
-/// Serve one client connection under the `(epoch, primary)` it was admitted with.
+/// Serve one client connection under the id it was admitted with.
 async fn handle(
     mut client: TcpStream,
     mut rx: watch::Receiver<Published>,
     cfg: &ProxyConfig,
 ) -> Result<()> {
     // Subscribed (this receiver) before dialing: any change from here on is seen.
-    let Some(admitted) = rx.borrow_and_update().clone() else {
+    let snap = rx.borrow_and_update().clone();
+    let (true, Some(admitted)) = (snap.routable, snap.id) else {
         return Ok(()); // refuse: drop closes the socket, nothing was read or sent
     };
     let addr = (cfg.addr_of)(&admitted.1);
@@ -239,8 +258,10 @@ async fn handle(
         .await
         .with_context(|| format!("dialing {addr} timed out"))?
         .with_context(|| format!("dialing {addr}"))?;
-    // Re-check after dialing, before any byte moves.
-    if *rx.borrow_and_update() != Some(admitted.clone()) {
+    // Re-check after dialing, before any byte moves. `borrow_and_update` marks
+    // this value as seen, so anything published after it wakes `changed()` below.
+    let snap = rx.borrow_and_update().clone();
+    if !snap.routable || snap.id.as_ref() != Some(&admitted) {
         return Ok(());
     }
     client.set_nodelay(true)?;
@@ -254,7 +275,7 @@ async fn handle(
                 return Ok(());
             }
             c = rx.changed() => {
-                if c.is_err() || *rx.borrow_and_update() != Some(admitted.clone()) {
+                if c.is_err() || rx.borrow_and_update().id.as_ref() != Some(&admitted) {
                     return Ok(()); // dropping both sockets disconnects the client
                 }
             }
@@ -357,7 +378,8 @@ mod tests {
     #[test]
     fn decide_refuses_without_status() {
         let t: Topology = serde_json::from_slice(&topo_json(1)).unwrap();
-        assert_eq!(decide(&t, None), None);
-        assert_eq!(decide(&t, Some(&HashMap::new())), None);
+        let want = Published { id: Some((1, "c-0".into())), routable: false };
+        assert_eq!(decide(&t, None), want);
+        assert_eq!(decide(&t, Some(&HashMap::new())), want);
     }
 }

@@ -395,3 +395,42 @@ async fn malformed_keys_do_not_block_other_clusters() {
     echo(&mut s).await;
     assert_eq!(greeting(env.port).await.as_deref(), Some("a"));
 }
+
+#[tokio::test]
+#[ignore]
+async fn status_only_changes_keep_open_connections_but_refuse_new_ones() {
+    let env = start(&etcd_ep(), FRESH).await;
+    let a = backend("a").await;
+    env.register("a", &a);
+    env.status("a", Role::Primary, 1, 10).await;
+    env.topo(1, Some("a"), ClusterPhase::Available, env.port).await;
+    let mut open = wait_greeting(env.port, "a", Duration::from_secs(5)).await;
+    echo(&mut open).await;
+    let settle = Duration::from_millis(1800); // more than one refresh
+
+    for role in [Role::Unknown, Role::Fenced, Role::Stopped, Role::Replica] {
+        env.status("a", role, 1, 11).await;
+        tokio::time::sleep(settle).await;
+        echo(&mut open).await;
+        assert_eq!(greeting(env.port).await, None, "new connection admitted with role {role:?}");
+    }
+    env.status("a", Role::Primary, 0, 12).await; // epoch_seen stale
+    tokio::time::sleep(settle).await;
+    echo(&mut open).await;
+    assert_eq!(greeting(env.port).await, None, "new connection admitted with stale epoch_seen");
+
+    env.store.delete(&keys::status(&env.cluster, "a")).await.unwrap();
+    tokio::time::sleep(settle).await;
+    echo(&mut open).await;
+    assert_eq!(greeting(env.port).await, None, "new connection admitted without a status");
+
+    env.status("a", Role::Primary, 1, 13).await;
+    let mut fresh = wait_greeting(env.port, "a", Duration::from_secs(5)).await;
+    echo(&mut fresh).await;
+    echo(&mut open).await;
+
+    // a new epoch is not a status change: every old connection goes
+    env.topo(2, Some("a"), ClusterPhase::Available, env.port).await;
+    assert!(closed_within(&mut open, Duration::from_secs(2)).await, "old epoch connection survived");
+    assert!(closed_within(&mut fresh, Duration::from_secs(2)).await, "old epoch connection survived");
+}
