@@ -27,6 +27,13 @@ pub fn host(h: &str) -> String {
 pub fn cluster_prefix(c: &str) -> String {
     format!("{CLUSTERS_PREFIX}{c}/")
 }
+/// Extract the cluster id from any key under `CLUSTERS_PREFIX`, e.g.
+/// `/minirds/clusters/orders/status/orders-2` -> `orders`. Returns `None` for other keys.
+pub fn cluster_of(key: &str) -> Option<&str> {
+    let rest = key.strip_prefix(CLUSTERS_PREFIX)?;
+    let (id, _) = rest.split_once('/')?;
+    if id.is_empty() { None } else { Some(id) }
+}
 pub fn spec(c: &str) -> String {
     format!("{}spec", cluster_prefix(c))
 }
@@ -54,6 +61,15 @@ mod tests {
     fn keys_layout() {
         assert_eq!(status("orders", "orders-2"), "/minirds/clusters/orders/status/orders-2");
         assert_eq!(failover_lock("orders"), "/minirds/locks/failover/orders");
+    }
+
+    #[test]
+    fn cluster_of_extracts_id() {
+        assert_eq!(cluster_of(&spec("orders")), Some("orders"));
+        assert_eq!(cluster_of(&status("orders", "orders-2")), Some("orders"));
+        assert_eq!(cluster_of(CLUSTERS_PREFIX), None);
+        assert_eq!(cluster_of("/minirds/clusters//spec"), None);
+        assert_eq!(cluster_of(HOSTS_PREFIX), None);
     }
 
     #[test]
