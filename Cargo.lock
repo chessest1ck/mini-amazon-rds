@@ -1100,7 +1100,11 @@ dependencies = [
 name = "minirds-proxy"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "chrono",
  "common",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
