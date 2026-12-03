@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 #[derive(Parser)]
-#[command(name = "minirds-check")]
+#[command(name = "minirds-check", version)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -59,7 +59,15 @@ async fn run(cli: Cli) -> Result<ExitCode> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    match run(Cli::parse()).await {
+    // `Cli::parse` would exit 2 on a usage error, which means "acked row lost" here.
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            let _ = e.print();
+            return if e.use_stderr() { ExitCode::from(1) } else { ExitCode::SUCCESS };
+        }
+    };
+    match run(cli).await {
         Ok(code) => code,
         Err(e) => {
             eprintln!("error: {e:#}");
