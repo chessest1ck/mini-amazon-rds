@@ -10,3 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 common = { workspace = true }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+bollard = { workspace = true }
+futures-util = { workspace = true }
