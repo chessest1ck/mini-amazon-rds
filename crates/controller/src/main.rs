@@ -1,6 +1,9 @@
+mod api;
 mod config;
 mod etcd;
+mod store;
 
+use api::AppState;
 use config::Config;
 use tracing::{error, info};
 
@@ -22,7 +25,7 @@ async fn main() {
     };
     info!(endpoints = ?cfg.etcd_endpoints, listen = %cfg.listen_addr, "starting controller");
 
-    let _client = match etcd::connect(&cfg.etcd_endpoints).await {
+    let client = match etcd::connect(&cfg.etcd_endpoints).await {
         Ok(c) => c,
         Err(e) => {
             error!("could not connect to etcd: {e}");
@@ -30,5 +33,18 @@ async fn main() {
         }
     };
     info!("connected to etcd");
-    // HTTP API and reconciler are added in the next steps.
+
+    let listener = match tokio::net::TcpListener::bind(cfg.listen_addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            error!("could not bind {}: {e}", cfg.listen_addr);
+            std::process::exit(1);
+        }
+    };
+    info!("HTTP API listening on {}", cfg.listen_addr);
+    let app = api::router(AppState { etcd: client });
+    if let Err(e) = axum::serve(listener, app).await {
+        error!("server error: {e}");
+        std::process::exit(1);
+    }
 }
