@@ -88,13 +88,13 @@ struct Parsed {
 /// Sort a flat listing into topologies and statuses. Keys of unknown kind are
 /// ignored; a value that does not parse is logged and skipped, so it can only
 /// make its own cluster unroutable.
-fn parse(kvs: Vec<(String, serde_json::Value)>) -> Parsed {
+fn parse(kvs: Vec<(String, Vec<u8>)>) -> Parsed {
     let mut out = Parsed::default();
     for (key, val) in kvs {
         let Some(rest) = key.strip_prefix(CLUSTERS_PREFIX) else { continue };
         let parts: Vec<&str> = rest.split('/').collect();
         match parts.as_slice() {
-            [c, "topology"] => match serde_json::from_value::<Topology>(val) {
+            [c, "topology"] => match serde_json::from_slice::<Topology>(&val) {
                 Ok(t) => {
                     out.topos.insert(c.to_string(), t);
                 }
@@ -103,7 +103,7 @@ fn parse(kvs: Vec<(String, serde_json::Value)>) -> Parsed {
                     out.bad_topo.insert(c.to_string());
                 }
             },
-            [c, "status", i] => match serde_json::from_value::<InstanceStatus>(val) {
+            [c, "status", i] => match serde_json::from_slice::<InstanceStatus>(&val) {
                 Ok(s) => {
                     out.statuses.entry(c.to_string()).or_default().insert(i.to_string(), s);
                 }
@@ -264,10 +264,10 @@ async fn handle(
 
 async fn refresh(store: &Store) -> Result<(Parsed, Instant)> {
     let started = Instant::now();
-    let kvs = tokio::time::timeout(LIST_TIMEOUT, store.list::<serde_json::Value>(CLUSTERS_PREFIX))
+    let kvs = tokio::time::timeout(LIST_TIMEOUT, store.list_raw(CLUSTERS_PREFIX))
         .await
         .context("listing clusters timed out")??;
-    Ok((parse(kvs.into_iter().map(|(k, v)| (k, v.value)).collect()), started))
+    Ok((parse(kvs), started))
 }
 
 async fn next_event(rx: &mut Option<tokio::sync::mpsc::Receiver<()>>) -> Option<()> {
@@ -326,20 +326,26 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn topo_json(epoch: u64) -> serde_json::Value {
+    fn topo_json(epoch: u64) -> Vec<u8> {
         json!({"phase":"available","epoch":epoch,"primary":"c-0","members":[],
                "sync_names":[],"writer_port":6500,"next_ordinal":1})
+        .to_string()
+        .into_bytes()
+    }
+
+    fn j(v: serde_json::Value) -> Vec<u8> {
+        v.to_string().into_bytes()
     }
 
     #[test]
     fn parse_ignores_unknown_keys_and_survives_bad_json() {
         let kvs = vec![
             ("/minirds/clusters/good/topology".to_string(), topo_json(3)),
-            ("/minirds/clusters/good/spec".to_string(), json!({"x": 1})),
-            ("/minirds/clusters/good/other/thing".to_string(), json!(1)),
-            ("/minirds/clusters/bad/topology".to_string(), json!("garbage")),
-            ("/minirds/clusters/bad/status/bad-0".to_string(), json!({"nope": true})),
-            ("/minirds/clusters/zzz".to_string(), json!(1)),
+            ("/minirds/clusters/good/spec".to_string(), j(json!({"x": 1}))),
+            ("/minirds/clusters/good/other/thing".to_string(), j(json!(1))),
+            ("/minirds/clusters/bad/topology".to_string(), b"not json at all".to_vec()),
+            ("/minirds/clusters/bad/status/bad-0".to_string(), b"\x00\xff".to_vec()),
+            ("/minirds/clusters/zzz".to_string(), j(json!(1))),
         ];
         let p = parse(kvs);
         assert_eq!(p.topos.len(), 1);
@@ -350,7 +356,7 @@ mod tests {
 
     #[test]
     fn decide_refuses_without_status() {
-        let t: Topology = serde_json::from_value(topo_json(1)).unwrap();
+        let t: Topology = serde_json::from_slice(&topo_json(1)).unwrap();
         assert_eq!(decide(&t, None), None);
         assert_eq!(decide(&t, Some(&HashMap::new())), None);
     }

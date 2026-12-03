@@ -140,3 +140,19 @@ async fn lock_and_campaign() {
     s.campaign(&format!("{p}election"), lease, "me").await.unwrap();
     s.delete_prefix(&p).await.unwrap();
 }
+
+#[tokio::test]
+#[ignore]
+async fn list_raw_returns_non_json_values() {
+    let s = store().await;
+    let p = prefix();
+    s.put(&format!("{p}good"), &spec(1), None).await.unwrap();
+    let mut c = etcd_client::Client::connect(["http://127.0.0.1:2379"], None).await.unwrap();
+    c.put(format!("{p}bad"), "not {json", None).await.unwrap();
+    assert!(s.list::<serde_json::Value>(&p).await.is_err());
+    let raw = s.list_raw(&p).await.unwrap();
+    assert_eq!(raw.len(), 2);
+    let bad = raw.iter().find(|(k, _)| k.ends_with("bad")).unwrap();
+    assert_eq!(bad.1, b"not {json");
+    s.delete_prefix(&p).await.unwrap();
+}

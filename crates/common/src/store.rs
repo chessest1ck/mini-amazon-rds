@@ -57,6 +57,20 @@ impl Store {
             .collect()
     }
 
+    /// Every key under `prefix` with its raw value, never parsing it. Use this
+    /// when one malformed value must not hide the others.
+    pub async fn list_raw(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>> {
+        let resp = self
+            .client
+            .kv_client()
+            .get(prefix, Some(GetOptions::new().with_prefix()))
+            .await?;
+        resp.kvs()
+            .iter()
+            .map(|kv| Ok((kv.key_str()?.to_string(), kv.value().to_vec())))
+            .collect()
+    }
+
     pub async fn put<T: Serialize>(&self, key: &str, v: &T, lease: Option<i64>) -> Result<()> {
         let opts = lease.map(|l| PutOptions::new().with_lease(l));
         self.client
