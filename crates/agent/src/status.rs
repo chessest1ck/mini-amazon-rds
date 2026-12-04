@@ -16,6 +16,7 @@ use common::{HostId, InstanceId, InstanceStatus, Role, Topology, instance_addr, 
 use etcd_client::Client;
 use tracing::warn;
 
+use crate::fence::Fenced;
 use crate::runtime::Runtime;
 
 /// The newest epoch each local instance was told it is primary for.
@@ -35,6 +36,12 @@ pub fn role_from_probe(running: bool, probe: Option<&PgProbe>) -> Role {
         (true, Some(p)) if p.in_recovery => Role::Replica,
         (true, Some(_)) => Role::Primary,
     }
+}
+
+/// A primary we made read-only is reported as `Fenced`, so the controller and
+/// anyone reading etcd can see it is no longer a usable primary.
+pub fn apply_fenced(role: Role, is_fenced: bool) -> Role {
+    if role == Role::Primary && is_fenced { Role::Fenced } else { role }
 }
 
 /// "orders-1" -> "orders", "orders-eu-2" -> "orders-eu". Instance ids are
@@ -100,12 +107,12 @@ pub async fn seed_epoch_seen(client: &mut Client, rt: &Runtime, host: &HostId) -
 }
 
 /// Report every second, forever. A failed round is logged and retried next second.
-pub async fn run_status_loop(mut client: Client, rt: Runtime, host: HostId, epoch_seen: EpochSeen) {
+pub async fn run_status_loop(mut client: Client, rt: Runtime, host: HostId, epoch_seen: EpochSeen, fenced: Fenced) {
     let mut last: HashMap<InstanceId, LastSeen> = HashMap::new();
     let mut tick = tokio::time::interval(REPORT_EVERY);
     loop {
         tick.tick().await;
-        if let Err(e) = report_once(&mut client, &rt, &host, &epoch_seen, &mut last).await {
+        if let Err(e) = report_once(&mut client, &rt, &host, &epoch_seen, &fenced, &mut last).await {
             warn!(%host, error = %e, "status report failed");
         }
     }
@@ -117,6 +124,7 @@ async fn report_once(
     rt: &Runtime,
     host: &HostId,
     epoch_seen: &EpochSeen,
+    fenced: &Fenced,
     last: &mut HashMap<InstanceId, LastSeen>,
 ) -> Result<()> {
     for (instance, running) in rt.list_local(host).await? {
@@ -126,7 +134,7 @@ async fn report_once(
         };
         let probe = if running { probe_instance(&instance).await } else { None };
         let seen = epoch_seen.lock().unwrap().get(&instance).copied().unwrap_or(0);
-        let status = build_status(
+        let mut status = build_status(
             &instance,
             host,
             running,
@@ -135,6 +143,7 @@ async fn report_once(
             seen,
             Utc::now(),
         );
+        status.role = apply_fenced(status.role, fenced.lock().unwrap().contains(&instance));
         client
             .put(keys::status(cluster, &instance), serde_json::to_vec(&status)?, None)
             .await?;
@@ -174,6 +183,13 @@ mod tests {
         assert_eq!(role_from_probe(true, None), Role::Unknown);
         assert_eq!(role_from_probe(true, Some(&probe(false, 1, 1))), Role::Primary);
         assert_eq!(role_from_probe(true, Some(&probe(true, 1, 1))), Role::Replica);
+    }
+
+    #[test]
+    fn fenced_primary_is_reported_as_fenced() {
+        assert_eq!(apply_fenced(Role::Primary, true), Role::Fenced);
+        assert_eq!(apply_fenced(Role::Primary, false), Role::Primary);
+        assert_eq!(apply_fenced(Role::Stopped, true), Role::Stopped);
     }
 
     #[test]
