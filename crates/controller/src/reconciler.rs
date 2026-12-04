@@ -4,14 +4,16 @@
 //! clusters and their instance statuses. The watch only makes the loop react sooner;
 //! the timer means a missed watch event is caught on the next tick.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::time::Duration;
 
-use common::{Role, keys};
+use common::health::Utc;
+use common::{ClusterId, ClusterPhase, InstanceId, MemberHealth, Role, keys};
 use etcd_client::{Client, WatchOptions, WatchStream};
 use tracing::{info, warn};
 
+use crate::detect::{self, FailureTracker, MemberReport, PgProbe};
 use crate::{plan, store};
 
 const TICK: Duration = Duration::from_secs(5);
@@ -25,6 +27,10 @@ enum Wake {
 pub async fn run(client: Client, port_range: RangeInclusive<u16>) {
     let mut tick = tokio::time::interval(TICK);
     let mut watch: Option<WatchStream> = None;
+    // Failure detection state. The tracker remembers unreachable streaks between passes.
+    // `health` is this pass's verdict per cluster, kept for step 4 (failover) to read.
+    let mut tracker = FailureTracker::default();
+    let mut health: HashMap<ClusterId, Vec<MemberReport>> = HashMap::new();
 
     loop {
         if watch.is_none() {
@@ -50,7 +56,7 @@ pub async fn run(client: Client, port_range: RangeInclusive<u16>) {
             // Re-created at the top of the next loop. The timer keeps us going meanwhile.
             watch = None;
         }
-        reconcile_all(&client, &port_range).await;
+        reconcile_all(&client, &port_range, &PgProbe, &mut tracker, &mut health).await;
     }
 }
 
@@ -74,7 +80,15 @@ async fn open_watch(client: &Client) -> Option<WatchStream> {
     }
 }
 
-async fn reconcile_all(client: &Client, port_range: &RangeInclusive<u16>) {
+async fn reconcile_all(
+    client: &Client,
+    port_range: &RangeInclusive<u16>,
+    probe: &PgProbe,
+    tracker: &mut FailureTracker,
+    health: &mut HashMap<ClusterId, Vec<MemberReport>>,
+) {
+    health.clear();
+    let mut watched: HashSet<InstanceId> = HashSet::new();
     let clusters = match store::list_clusters(client).await {
         Ok(c) => c,
         Err(e) => {
@@ -145,6 +159,27 @@ async fn reconcile_all(client: &Client, port_range: &RangeInclusive<u16>) {
             }
         };
 
+        // Failure detection. Only for a running cluster: members of a Creating cluster are
+        // not up yet, and a deleting cluster is being stopped on purpose. Observe only; nothing
+        // acts on the result yet.
+        if topo.phase == ClusterPhase::Available && !rec.spec.deleting {
+            let reports = detect::assess(
+                probe,
+                tracker,
+                &topo.members,
+                &statuses,
+                &live_ids,
+                Utc::now(),
+            )
+            .await;
+            for r in &reports {
+                watched.insert(r.instance.clone());
+                log_health(&id, r);
+            }
+            // TODO(step4): failover reads `health` and acts on `MemberHealth::Failed`.
+            health.insert(id.clone(), reports);
+        }
+
         let free_port = plan::lowest_free_port(port_range, &used_ports);
         if free_port.is_none() && topo.writer_port == 0 && !rec.spec.deleting {
             warn!(cluster = %id, range = ?port_range, "reconcile: no free writer port");
@@ -171,5 +206,32 @@ async fn reconcile_all(client: &Client, port_range: &RangeInclusive<u16>) {
             Ok(false) => info!(cluster = %id, "reconcile: topology changed; retrying next tick"),
             Err(e) => warn!(cluster = %id, "reconcile: could not apply plan: {e}"),
         }
+    }
+    // Drop streaks for instances that are gone or no longer watched.
+    tracker.retain(&watched);
+}
+
+fn log_health(cluster: &str, r: &MemberReport) {
+    let (cluster, instance, host, health) = (cluster, &r.instance, &r.host, r.health);
+    match r.health {
+        MemberHealth::Healthy => {
+            info!(cluster, %instance, %host, ?health, "detect: member healthy")
+        }
+        MemberHealth::Suspect => warn!(
+            cluster, %instance, %host, ?health,
+            "detect: status missing or stale, but the database answers; the agent may be stuck"
+        ),
+        MemberHealth::AgentLost => warn!(
+            cluster, %instance, %host, ?health,
+            "detect: host lease gone, but the database answers; not a failure"
+        ),
+        MemberHealth::Unreachable => warn!(
+            cluster, %instance, %host, ?health,
+            "detect: database not answering; failed if this continues"
+        ),
+        MemberHealth::Failed => warn!(
+            cluster, %instance, %host, ?health,
+            "detect: member FAILED, database unreachable past the grace period"
+        ),
     }
 }
