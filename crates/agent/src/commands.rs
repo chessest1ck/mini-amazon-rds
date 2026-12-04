@@ -6,9 +6,12 @@
 //! The agent's job is to make its containers match.
 
 use anyhow::{Result, bail};
-use common::{AgentCommand, CommandAction, HostId, Role};
+use common::{AgentCommand, CommandAction, HostId, Role, keys};
+use etcd_client::{Client, GetOptions};
+use tracing::{info, warn};
 
-use crate::runtime::InstanceSpec;
+use crate::runtime::{InstanceSpec, Runtime};
+use crate::status::EpochSeen;
 
 /// What the agent will do for one command.
 #[derive(Clone, Debug, PartialEq)]
@@ -55,6 +58,49 @@ pub fn plan_command(host: &HostId, cmd: &AgentCommand) -> Result<Step> {
             }))
         }
     }
+}
+
+/// Read every command addressed to this host from etcd.
+/// A note we can't read (bad JSON) is logged and skipped, so one bad note
+/// doesn't stop the others.
+pub async fn list_commands(client: &mut Client, host: &HostId) -> Result<Vec<AgentCommand>> {
+    let resp = client
+        .get(keys::commands_prefix(host), Some(GetOptions::new().with_prefix()))
+        .await?;
+    let mut commands = Vec::new();
+    for kv in resp.kvs() {
+        match serde_json::from_slice::<AgentCommand>(kv.value()) {
+            Ok(cmd) => commands.push(cmd),
+            Err(e) => warn!(key = %String::from_utf8_lossy(kv.key()), error = %e, "skipping unreadable command"),
+        }
+    }
+    Ok(commands)
+}
+
+/// Do one step for one command. Safe to repeat: running a running container,
+/// stopping a stopped one, or destroying a missing one changes nothing.
+pub async fn apply_step(rt: &Runtime, cmd: &AgentCommand, step: &Step, epoch_seen: &EpochSeen) -> Result<()> {
+    match step {
+        Step::Run(spec) => {
+            rt.ensure_running(spec).await?;
+            // Remember "I was told to be primary for this epoch". Fencing uses it
+            // to tell a legitimate primary from a stale one.
+            if spec.role_env == "primary" {
+                let mut seen = epoch_seen.lock().unwrap();
+                let entry = seen.entry(cmd.instance.clone()).or_insert(0);
+                if cmd.epoch > *entry {
+                    *entry = cmd.epoch;
+                    info!(instance = %cmd.instance, epoch = cmd.epoch, "running as primary");
+                }
+            }
+        }
+        Step::Stop => rt.stop(&cmd.instance).await?,
+        Step::Destroy => {
+            rt.remove(&cmd.instance, true).await?;
+            epoch_seen.lock().unwrap().remove(&cmd.instance);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
