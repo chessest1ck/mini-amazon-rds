@@ -40,6 +40,7 @@ etcdctl get --prefix /minirds/
 - `orders-0` on `h1` as primary
 - `orders-1` and `orders-2` on `h2` and `h3`
 - three `run` commands
+- `writer_port: 6500` in the topology, and `/minirds/clusters/orders/primary` set to `orders-0`
 - the phase is still `creating`
 
 ## 5. Fake healthy statuses
