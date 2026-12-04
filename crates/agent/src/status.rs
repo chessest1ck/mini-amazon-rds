@@ -143,7 +143,7 @@ async fn report_once(
 }
 
 /// Connect + probe within 1 s. None = the database didn't answer in time.
-async fn probe_instance(instance: &InstanceId) -> Option<PgProbe> {
+pub async fn probe_instance(instance: &InstanceId) -> Option<PgProbe> {
     let attempt = async {
         let c = pg::connect(&instance_addr(instance)).await?;
         pg::probe(&c).await
