@@ -25,6 +25,14 @@ fn assigned_port(port: u16) -> Option<u16> {
     (port != WRITER_PORT_UNASSIGNED).then_some(port)
 }
 
+fn record(spec: ClusterSpec, topo: Option<&Topology>) -> ClusterRecord {
+    ClusterRecord {
+        spec,
+        phase: topo.map(|t| t.phase),
+        writer_port: topo.and_then(|t| assigned_port(t.writer_port)),
+    }
+}
+
 #[derive(Debug)]
 pub enum StoreError {
     Etcd(etcd_client::Error),
@@ -109,11 +117,7 @@ pub async fn create_cluster(
 
     let resp = kv.txn(txn).await?;
     if resp.succeeded() {
-        return Ok(CreateOutcome::Created(ClusterRecord {
-            spec,
-            phase: Some(topo.phase),
-            writer_port: assigned_port(topo.writer_port),
-        }));
+        return Ok(CreateOutcome::Created(record(spec, Some(&topo))));
     }
 
     // Else-branch: the two Get ops, in order (spec, topology).
@@ -241,7 +245,9 @@ pub async fn apply_plan(
     let topo_key = keys::topology(cluster);
     let deletes: BTreeSet<&str> = plan.delete_keys.iter().map(String::as_str).collect();
 
-    let mut ops = Vec::new();
+    // Sized for the topology, the primary key, every command and every delete. Each put is
+    // checked against `deletes` before its value is built, so nothing is serialized in vain.
+    let mut ops = Vec::with_capacity(2 + plan.commands.len() + deletes.len());
     if !deletes.contains(topo_key.as_str()) {
         ops.push(TxnOp::put(
             topo_key.clone(),
@@ -307,18 +313,13 @@ pub async fn mark_deleting(client: &Client, name: &str) -> Result<DeleteOutcome,
     let spec: ClusterSpec = serde_json::from_slice(spec_kv.value())?;
     let topo: Topology = serde_json::from_slice(topo_kv.value())?;
     if spec.deleting {
-        return Ok(DeleteOutcome::AlreadyDeleting(ClusterRecord {
-            spec,
-            phase: Some(topo.phase),
-            writer_port: assigned_port(topo.writer_port),
-        }));
+        return Ok(DeleteOutcome::AlreadyDeleting(record(spec, Some(&topo))));
     }
 
     let mut marked_spec = spec;
     marked_spec.deleting = true;
     let mut marked_topo = topo;
     marked_topo.phase = ClusterPhase::Deleting;
-    let writer_port = assigned_port(marked_topo.writer_port);
 
     let txn = Txn::new()
         .when([
@@ -332,28 +333,22 @@ pub async fn mark_deleting(client: &Client, name: &str) -> Result<DeleteOutcome,
     if !kv.txn(txn).await?.succeeded() {
         return Ok(DeleteOutcome::Conflict);
     }
-    Ok(DeleteOutcome::Marked(ClusterRecord {
-        spec: marked_spec,
-        phase: Some(ClusterPhase::Deleting),
-        writer_port,
-    }))
+    Ok(DeleteOutcome::Marked(record(
+        marked_spec,
+        Some(&marked_topo),
+    )))
 }
 
 #[derive(Default)]
 struct Partial {
     spec: Option<ClusterSpec>,
-    phase: Option<ClusterPhase>,
-    writer_port: Option<u16>,
+    topology: Option<Topology>,
 }
 
 impl Partial {
     /// `None` when there is no spec, so there is no cluster to report.
     fn into_record(self) -> Option<ClusterRecord> {
-        self.spec.map(|spec| ClusterRecord {
-            spec,
-            phase: self.phase,
-            writer_port: self.writer_port,
-        })
+        self.spec.map(|spec| record(spec, self.topology.as_ref()))
     }
 }
 
@@ -370,10 +365,7 @@ fn assemble(kvs: &[KeyValue]) -> Result<BTreeMap<String, Partial>, StoreError> {
         if key == keys::spec(&id) {
             out.entry(id).or_default().spec = Some(serde_json::from_slice(kv.value())?);
         } else if key == keys::topology(&id) {
-            let topo: Topology = serde_json::from_slice(kv.value())?;
-            let entry = out.entry(id).or_default();
-            entry.phase = Some(topo.phase);
-            entry.writer_port = assigned_port(topo.writer_port);
+            out.entry(id).or_default().topology = Some(serde_json::from_slice(kv.value())?);
         }
     }
     Ok(out)
