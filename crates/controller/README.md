@@ -183,6 +183,35 @@ once placement happens.
   exception to leaving them alone is that cluster removal deletes the cluster's `status/*`
   keys (see Deletion).
 
+## Failure detection
+
+Each pass, for every member of an `available` cluster that is not being deleted, the
+controller decides how healthy the member is (`common::MemberHealth`). It uses two signals
+and keeps them apart: the agent (its `hosts/{h}` lease and its status report) and the
+database itself (`common::pg::direct_check`). A dead agent alone is not a failure.
+
+| Host lease | Status | Direct DB check | Health |
+|---|---|---|---|
+| live | fresh, `db_reachable` true | not run | `Healthy` |
+| live | fresh, `db_reachable` false | not run | `Unreachable` |
+| live | missing or stale | answers | `Suspect` (agent stuck, database fine) |
+| live | missing or stale | silent | `Unreachable` |
+| gone | any | answers | `AgentLost` (agent down, database fine) |
+| gone | any | silent | `Unreachable` |
+
+A status is stale after `STALE_AFTER` (5 s). A member that is `Unreachable` for
+`GRACE_PASSES` (3) passes in a row, about 15 s, becomes `Failed`. `Suspect` and `AgentLost`
+never count toward failure. The streak is kept in memory, so a controller restart only
+delays a verdict.
+
+This step only observes. It logs one line per member and keeps the verdicts for failover
+(step 4), which will act on `Failed`. It writes nothing to etcd. Clusters that are
+`creating` or being deleted are skipped.
+
+The direct check reaches Postgres by container name (for example `orders-0:5432`), so it
+only works when the controller runs on the `minirds` Docker network. With `cargo run` on a
+laptop every member will log `Unreachable` and then `Failed`; ignore that.
+
 ## Not in this step
 
 Failover, restore, rebuild, workflows, and the proxy's writer endpoint.
