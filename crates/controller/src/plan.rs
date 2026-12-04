@@ -84,7 +84,7 @@ pub fn plan(
             && next
                 .members
                 .iter()
-                .all(|m| member_healthy(statuses, m, &next))
+                .all(|m| member_healthy(statuses, &live_hosts, m, &next))
         {
             next.phase = ClusterPhase::Available;
         }
@@ -190,10 +190,19 @@ fn member_role(statuses: &[InstanceStatus], m: &Member) -> Option<Role> {
     member_status(statuses, m).map(|s| s.role)
 }
 
-/// A member is healthy when its database is reachable, it has seen the current epoch,
-/// and its role matches the topology: the primary is Primary, and each replica is a
-/// Replica that replicates from the primary.
-fn member_healthy(statuses: &[InstanceStatus], m: &Member, next: &Topology) -> bool {
+/// A member is healthy when its host is live, its database is reachable, it has seen the
+/// current epoch, and its role matches the topology: the primary is Primary, and each
+/// replica is a Replica that replicates from the primary.
+fn member_healthy(
+    statuses: &[InstanceStatus],
+    live_hosts: &HashSet<&str>,
+    m: &Member,
+    next: &Topology,
+) -> bool {
+    // A status outlives its host, so a good-looking status alone proves nothing.
+    if !live_hosts.contains(m.host.as_str()) {
+        return false;
+    }
     let Some(s) = member_status(statuses, m) else {
         return false;
     };
@@ -358,6 +367,21 @@ mod tests {
         );
         assert_eq!(p.topology.phase, ClusterPhase::Available);
         assert!(p.changed);
+    }
+
+    #[test]
+    fn stays_creating_when_a_member_host_is_dead() {
+        let first = placed();
+        // h3 is gone, but the last status of orders-2 still looks healthy.
+        let live = [host("h1"), host("h2")];
+        let p = plan(
+            &spec(2, false),
+            &first.topology,
+            &healthy_statuses(),
+            &live,
+            &first.commands,
+        );
+        assert_eq!(p.topology.phase, ClusterPhase::Creating);
     }
 
     #[test]
