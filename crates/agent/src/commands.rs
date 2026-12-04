@@ -5,9 +5,11 @@
 //! should look like (run as primary, run as replica of X, stopped, destroyed).
 //! The agent's job is to make its containers match.
 
+use std::time::Duration;
+
 use anyhow::{Result, bail};
 use common::{AgentCommand, CommandAction, HostId, Role, keys};
-use etcd_client::{Client, GetOptions};
+use etcd_client::{Client, GetOptions, WatchOptions};
 use tracing::{info, warn};
 
 use crate::runtime::{InstanceSpec, Runtime};
@@ -101,6 +103,64 @@ pub async fn apply_step(rt: &Runtime, cmd: &AgentCommand, step: &Step, epoch_see
         }
     }
     Ok(())
+}
+
+/// How often we re-apply every command even if nothing changed. Catches any
+/// missed watch event, and repairs containers someone stopped by hand.
+pub const RESYNC_EVERY: Duration = Duration::from_secs(2);
+
+/// Follow the controller's commands forever: apply them all, then wait until a
+/// command changes (etcd watch) or 2 s pass, and apply them all again.
+pub async fn run_command_loop(mut client: Client, rt: Runtime, host: HostId, epoch_seen: EpochSeen) {
+    let mut tick = tokio::time::interval(RESYNC_EVERY);
+    loop {
+        // Ask etcd to tell us whenever something under our commands folder changes.
+        let watch = client
+            .watch(keys::commands_prefix(&host), Some(WatchOptions::new().with_prefix()))
+            .await;
+        let mut changes = match watch {
+            Ok(stream) => stream,
+            Err(e) => {
+                warn!(%host, error = %e, "cannot watch commands, retrying in 1 s");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+        loop {
+            apply_all(&mut client, &rt, &host, &epoch_seen).await;
+            tokio::select! {
+                _ = tick.tick() => {}
+                change = changes.message() => match change {
+                    Ok(Some(_)) => {}
+                    _ => {
+                        warn!(%host, "command watch ended, re-creating it");
+                        break;
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// One round: read every command for this host and apply it.
+/// A failing command is logged; the others still run.
+async fn apply_all(client: &mut Client, rt: &Runtime, host: &HostId, epoch_seen: &EpochSeen) {
+    let commands = match list_commands(client, host).await {
+        Ok(c) => c,
+        Err(e) => {
+            warn!(%host, error = %e, "cannot read commands");
+            return;
+        }
+    };
+    for cmd in commands {
+        let result = match plan_command(host, &cmd) {
+            Ok(step) => apply_step(rt, &cmd, &step, epoch_seen).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = result {
+            warn!(instance = %cmd.instance, error = %e, "command failed, will retry");
+        }
+    }
 }
 
 #[cfg(test)]

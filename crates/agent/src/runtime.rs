@@ -41,6 +41,8 @@ pub fn volume_name(i: &InstanceId) -> String {
     format!("minirds-{i}")
 }
 
+/// Cheap to clone: every clone talks to the same Docker.
+#[derive(Clone)]
 pub struct Runtime {
     docker: Docker,
 }
