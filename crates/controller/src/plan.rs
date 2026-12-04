@@ -19,6 +19,9 @@ pub struct Plan {
     pub topology: Topology,
     /// The commands this cluster should have now, as (key, command) pairs.
     pub commands: Vec<(String, AgentCommand)>,
+    /// The instance id to write to the cluster's `primary` key, in the same transaction as
+    /// the topology. Set only when this plan places the primary.
+    pub primary_put: Option<String>,
     /// Exact keys to delete. Filled when a deleted cluster is fully stopped, and for stored
     /// commands that point at an instance that is not a member.
     pub delete_keys: Vec<String>,
@@ -53,6 +56,7 @@ pub fn plan(
             cluster_removed = true;
             delete_keys.push(keys::spec(cluster));
             delete_keys.push(keys::topology(cluster));
+            delete_keys.push(keys::primary(cluster));
             delete_keys.extend(statuses.iter().map(|s| keys::status(cluster, &s.instance)));
             delete_keys.extend(
                 commands
@@ -99,6 +103,12 @@ pub fn plan(
         }
     }
 
+    let primary_put = if next.primary != topo.primary {
+        next.primary.clone()
+    } else {
+        None
+    };
+
     let stored: HashMap<&str, &AgentCommand> =
         commands.iter().map(|(k, c)| (k.as_str(), c)).collect();
     let changed = next != *topo
@@ -110,6 +120,7 @@ pub fn plan(
     Plan {
         topology: next,
         commands: planned,
+        primary_put,
         delete_keys,
         changed,
     }
@@ -286,6 +297,7 @@ mod tests {
         assert_eq!(hosts, ["h1", "h2", "h3"], "distinct hosts, sorted order");
         assert_eq!(p.topology.primary.as_deref(), Some("orders-0"));
         assert_eq!(p.topology.members[0].host, "h1");
+        assert_eq!(p.primary_put.as_deref(), Some("orders-0"));
         assert_eq!(p.commands.len(), 3);
         assert_eq!(
             action_of(&p.commands, "orders-0"),
@@ -313,6 +325,7 @@ mod tests {
         assert_eq!(p.topology, fresh());
         assert!(p.commands.is_empty());
         assert!(p.delete_keys.is_empty());
+        assert_eq!(p.primary_put, None);
         assert!(!p.changed);
     }
 
@@ -330,6 +343,7 @@ mod tests {
         assert!(!second.changed);
         assert_eq!(second.topology, first.topology);
         assert_eq!(second.commands, first.commands);
+        assert_eq!(second.primary_put, None, "the primary key is written once");
         assert!(second.delete_keys.is_empty());
     }
 
@@ -421,7 +435,9 @@ mod tests {
         assert!(p.commands.is_empty());
         assert!(p.delete_keys.contains(&keys::spec("orders")));
         assert!(p.delete_keys.contains(&keys::topology("orders")));
+        assert!(p.delete_keys.contains(&keys::primary("orders")));
         assert!(p.delete_keys.contains(&keys::status("orders", "orders-1")));
+        assert_eq!(p.primary_put, None);
         for (key, _) in &first.commands {
             assert!(p.delete_keys.contains(key), "{key}");
         }

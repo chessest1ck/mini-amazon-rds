@@ -255,6 +255,12 @@ pub async fn apply_plan(
             None,
         ));
     }
+    if let Some(instance) = &plan.primary_put {
+        let key = keys::primary(cluster);
+        if !deletes.contains(key.as_str()) {
+            ops.push(TxnOp::put(key, instance.as_bytes().to_vec(), None));
+        }
+    }
     for (key, cmd) in &plan.commands {
         if !deletes.contains(key.as_str()) {
             ops.push(TxnOp::put(key.clone(), serde_json::to_vec(cmd)?, None));
