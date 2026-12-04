@@ -85,15 +85,15 @@ pub async fn apply_step(rt: &Runtime, cmd: &AgentCommand, step: &Step, epoch_see
     match step {
         Step::Run(spec) => {
             rt.ensure_running(spec).await?;
-            // Remember "I was told to be primary for this epoch". Fencing uses it
-            // to tell a legitimate primary from a stale one.
-            if spec.role_env == "primary" {
-                let mut seen = epoch_seen.lock().unwrap();
-                let entry = seen.entry(cmd.instance.clone()).or_insert(0);
-                if cmd.epoch > *entry {
-                    *entry = cmd.epoch;
-                    info!(instance = %cmd.instance, epoch = cmd.epoch, "running as primary");
-                }
+            // Remember the newest epoch the controller told this instance about.
+            // The controller only calls a member healthy once its status shows the
+            // current epoch (replicas too), and fencing uses it to tell a freshly
+            // promoted primary from a stale one.
+            let mut seen = epoch_seen.lock().unwrap();
+            let entry = seen.entry(cmd.instance.clone()).or_insert(0);
+            if cmd.epoch > *entry {
+                *entry = cmd.epoch;
+                info!(instance = %cmd.instance, epoch = cmd.epoch, role = %spec.role_env, "running");
             }
         }
         Step::Stop => rt.stop(&cmd.instance).await?,
