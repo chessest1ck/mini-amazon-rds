@@ -16,6 +16,8 @@ pub struct PgProbe {
     pub in_recovery: bool,
     /// Primary: its current WAL position. Replica: the WAL it has received.
     pub lsn: u64,
+    /// WAL already applied (visible to queries). On a primary, the same as `lsn`.
+    pub replay_lsn: u64,
     /// Goes up by one after every promotion.
     pub timeline: u32,
     /// Replica only: the host it is streaming from.
@@ -63,6 +65,17 @@ pub async fn probe(c: &Client) -> Result<PgProbe> {
         None => 0,
     };
 
+    // 2b. How much of it is applied? (a replica can receive faster than it replays)
+    let replay_lsn = if in_recovery {
+        let t: Option<String> = c.query_one("SELECT pg_last_wal_replay_lsn()::text", &[]).await?.get(0);
+        match t {
+            Some(t) => parse_lsn(&t).with_context(|| format!("cannot parse LSN {t:?}"))?,
+            None => 0,
+        }
+    } else {
+        lsn
+    };
+
     // 3. Which timeline?
     let timeline: i32 = c
         .query_one("SELECT timeline_id FROM pg_control_checkpoint()", &[])
@@ -79,7 +92,7 @@ pub async fn probe(c: &Client) -> Result<PgProbe> {
         None
     };
 
-    Ok(PgProbe { in_recovery, lsn, timeline: timeline as u32, upstream })
+    Ok(PgProbe { in_recovery, lsn, replay_lsn, timeline: timeline as u32, upstream })
 }
 
 /// Turn a replica into a primary (`pg_promote`), waiting up to 30 s.
