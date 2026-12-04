@@ -5,6 +5,7 @@
 //! the timer means a missed watch event is caught on the next tick.
 
 use std::collections::HashSet;
+use std::ops::RangeInclusive;
 use std::time::Duration;
 
 use common::{Role, keys};
@@ -21,7 +22,7 @@ enum Wake {
     WatchBroken,
 }
 
-pub async fn run(client: Client) {
+pub async fn run(client: Client, port_range: RangeInclusive<u16>) {
     let mut tick = tokio::time::interval(TICK);
     let mut watch: Option<WatchStream> = None;
 
@@ -49,7 +50,7 @@ pub async fn run(client: Client) {
             // Re-created at the top of the next loop. The timer keeps us going meanwhile.
             watch = None;
         }
-        reconcile_all(&client).await;
+        reconcile_all(&client, &port_range).await;
     }
 }
 
@@ -73,7 +74,7 @@ async fn open_watch(client: &Client) -> Option<WatchStream> {
     }
 }
 
-async fn reconcile_all(client: &Client) {
+async fn reconcile_all(client: &Client, port_range: &RangeInclusive<u16>) {
     let clusters = match store::list_clusters(client).await {
         Ok(c) => c,
         Err(e) => {
@@ -97,6 +98,9 @@ async fn reconcile_all(client: &Client) {
             return;
         }
     };
+
+    // Ports held by any cluster, including ones being deleted. Grows as this pass assigns more.
+    let mut used_ports: HashSet<u16> = clusters.iter().filter_map(|c| c.writer_port).collect();
 
     for rec in clusters {
         let id = rec.spec.id.clone();
@@ -141,18 +145,28 @@ async fn reconcile_all(client: &Client) {
             }
         };
 
-        let plan = plan::plan(&rec.spec, &topo, &statuses, &live, &commands);
+        let free_port = plan::lowest_free_port(port_range, &used_ports);
+        if free_port.is_none() && topo.writer_port == 0 && !rec.spec.deleting {
+            warn!(cluster = %id, range = ?port_range, "reconcile: no free writer port");
+        }
+        let plan = plan::plan(&rec.spec, &topo, &statuses, &live, &commands, free_port);
         if !plan.changed {
             continue;
         }
         match store::apply_plan(client, &id, rev, &plan).await {
-            Ok(true) => info!(
-                cluster = %id,
-                phase = ?plan.topology.phase,
-                commands = plan.commands.len(),
-                deletes = plan.delete_keys.len(),
-                "reconcile: applied plan"
-            ),
+            Ok(true) => {
+                if plan.topology.writer_port != 0 {
+                    used_ports.insert(plan.topology.writer_port);
+                }
+                info!(
+                    cluster = %id,
+                    phase = ?plan.topology.phase,
+                    writer_port = plan.topology.writer_port,
+                    commands = plan.commands.len(),
+                    deletes = plan.delete_keys.len(),
+                    "reconcile: applied plan"
+                );
+            }
             // The topology changed after we read it. The next tick plans again from fresh data.
             Ok(false) => info!(cluster = %id, "reconcile: topology changed; retrying next tick"),
             Err(e) => warn!(cluster = %id, "reconcile: could not apply plan: {e}"),

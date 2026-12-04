@@ -1,14 +1,18 @@
 use std::net::SocketAddr;
+use std::ops::RangeInclusive;
 
 /// Runtime configuration, read from environment variables.
 ///
 /// - `MINIRDS_ETCD`: comma-separated list, e.g. `http://127.0.0.1:2379,http://127.0.0.1:2380`.
 ///   Defaults to `http://127.0.0.1:2379`.
 /// - `MINIRDS_LISTEN`: address for the HTTP API. Defaults to `127.0.0.1:8080`.
+/// - `MINIRDS_PORT_RANGE`: writer ports to hand out to clusters, as `first-last`, both
+///   included. Defaults to `6500-6599`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub etcd_endpoints: Vec<String>,
     pub listen_addr: SocketAddr,
+    pub port_range: RangeInclusive<u16>,
 }
 
 impl Config {
@@ -35,8 +39,21 @@ impl Config {
             .parse::<SocketAddr>()
             .map_err(|e| format!("MINIRDS_LISTEN={listen_raw:?} is not a socket address: {e}"))?;
 
-        Ok(Self { etcd_endpoints, listen_addr })
+        let range_raw = get("MINIRDS_PORT_RANGE").unwrap_or_else(|| "6500-6599".to_string());
+        let port_range = parse_port_range(&range_raw).ok_or_else(|| {
+            format!("MINIRDS_PORT_RANGE={range_raw:?} is not a port range like 6500-6599")
+        })?;
+
+        Ok(Self { etcd_endpoints, listen_addr, port_range })
     }
+}
+
+/// Parse `first-last`. Port 0 is not allowed, because the topology uses 0 for "unassigned".
+fn parse_port_range(raw: &str) -> Option<RangeInclusive<u16>> {
+    let (first, last) = raw.split_once('-')?;
+    let first: u16 = first.trim().parse().ok()?;
+    let last: u16 = last.trim().parse().ok()?;
+    (first != 0 && first <= last).then_some(first..=last)
 }
 
 #[cfg(test)]
@@ -55,6 +72,21 @@ mod tests {
         let cfg = Config::from_lookup(env(&[])).unwrap();
         assert_eq!(cfg.etcd_endpoints, vec!["http://127.0.0.1:2379"]);
         assert_eq!(cfg.listen_addr, "127.0.0.1:8080".parse().unwrap());
+        assert_eq!(cfg.port_range, 6500..=6599);
+    }
+
+    #[test]
+    fn parses_port_range() {
+        let cfg = Config::from_lookup(env(&[("MINIRDS_PORT_RANGE", " 7000 - 7000 ")])).unwrap();
+        assert_eq!(cfg.port_range, 7000..=7000);
+    }
+
+    #[test]
+    fn rejects_bad_port_range() {
+        for bad in ["", "6500", "6599-6500", "0-10", "a-b", "6500-70000", "1-2-3"] {
+            let err = Config::from_lookup(env(&[("MINIRDS_PORT_RANGE", bad)])).unwrap_err();
+            assert!(err.contains("MINIRDS_PORT_RANGE"), "{bad:?}");
+        }
     }
 
     #[test]

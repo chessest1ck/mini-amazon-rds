@@ -2,11 +2,12 @@
 //! commands agents should run, and the keys to delete. No etcd calls happen here; the
 //! reconciler applies the result.
 //!
-//! Inputs for one cluster: its spec, its topology, its statuses, the live hosts, and the
-//! stored commands. Callers pass statuses for this cluster only. Commands may include
+//! Inputs for one cluster: its spec, its topology, its statuses, the live hosts, the
+//! stored commands, and a writer port that no cluster uses yet. Callers pass statuses for this cluster only. Commands may include
 //! other clusters; only commands whose `cluster` is this cluster are looked at.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::RangeInclusive;
 
 use common::{
     AgentCommand, ClusterPhase, ClusterSpec, CommandAction, HostInfo, InstanceStatus, Member,
@@ -19,6 +20,9 @@ pub struct Plan {
     pub topology: Topology,
     /// The commands this cluster should have now, as (key, command) pairs.
     pub commands: Vec<(String, AgentCommand)>,
+    /// The instance id to write to the cluster's `primary` key, in the same transaction as
+    /// the topology. Set only when this plan places the primary or assigns the writer port.
+    pub primary_put: Option<String>,
     /// Exact keys to delete. Filled when a deleted cluster is fully stopped, and for stored
     /// commands that point at an instance that is not a member.
     pub delete_keys: Vec<String>,
@@ -34,6 +38,7 @@ pub fn plan(
     statuses: &[InstanceStatus],
     live: &[HostInfo],
     commands: &[(String, AgentCommand)],
+    free_port: Option<u16>,
 ) -> Plan {
     let cluster = spec.id.as_str();
     let live_hosts: HashSet<&str> = live.iter().map(|h| h.host.as_str()).collect();
@@ -53,6 +58,7 @@ pub fn plan(
             cluster_removed = true;
             delete_keys.push(keys::spec(cluster));
             delete_keys.push(keys::topology(cluster));
+            delete_keys.push(keys::primary(cluster));
             delete_keys.extend(statuses.iter().map(|s| keys::status(cluster, &s.instance)));
             delete_keys.extend(
                 commands
@@ -61,17 +67,20 @@ pub fn plan(
                     .map(|(k, _)| k.clone()),
             );
         } else {
-            for m in next
-                .members
-                .iter()
-                .filter(|m| live_hosts.contains(m.host.as_str()))
-            {
+            // Every member gets Stop, including one on a dead host. That replaces its stored
+            // Run, so a host that comes back during teardown does not start the instance again.
+            for m in &next.members {
                 planned.push(command(cluster, m, next.epoch, CommandAction::Stop));
             }
         }
     } else {
-        if next.phase == ClusterPhase::Creating && next.members.is_empty() {
+        // Without a free port nothing is placed: the cluster could not be reached.
+        if next.phase == ClusterPhase::Creating && next.members.is_empty() && free_port.is_some() {
             place(&mut next, cluster, spec.replicas, live);
+        }
+        // Covers a new placement, and a topology that was placed before ports were assigned.
+        if next.writer_port == 0 && !next.members.is_empty() {
+            next.writer_port = free_port.unwrap_or(0);
         }
         for m in next.members.clone() {
             let action = run_action(&next, &m, spec.mode);
@@ -79,10 +88,11 @@ pub fn plan(
         }
         if next.phase == ClusterPhase::Creating
             && !next.members.is_empty()
+            && next.writer_port != 0
             && next
                 .members
                 .iter()
-                .all(|m| member_healthy(statuses, m, &next))
+                .all(|m| member_healthy(statuses, &live_hosts, m, &next))
         {
             next.phase = ClusterPhase::Available;
         }
@@ -99,6 +109,13 @@ pub fn plan(
         }
     }
 
+    // A topology stored without a port also has no primary key yet, so write it then too.
+    let primary_put = if next.primary != topo.primary || next.writer_port != topo.writer_port {
+        next.primary.clone()
+    } else {
+        None
+    };
+
     let stored: HashMap<&str, &AgentCommand> =
         commands.iter().map(|(k, c)| (k.as_str(), c)).collect();
     let changed = next != *topo
@@ -110,9 +127,15 @@ pub fn plan(
     Plan {
         topology: next,
         commands: planned,
+        primary_put,
         delete_keys,
         changed,
     }
+}
+
+/// The lowest port in `range` that is not in `used`.
+pub fn lowest_free_port(range: &RangeInclusive<u16>, used: &HashSet<u16>) -> Option<u16> {
+    range.clone().find(|p| !used.contains(p))
 }
 
 /// First placement: primary on the first sorted live host, then `replicas` standbys on the
@@ -181,10 +204,19 @@ fn member_role(statuses: &[InstanceStatus], m: &Member) -> Option<Role> {
     member_status(statuses, m).map(|s| s.role)
 }
 
-/// A member is healthy when its database is reachable, it has seen the current epoch,
-/// and its role matches the topology: the primary is Primary, and each replica is a
-/// Replica that replicates from the primary.
-fn member_healthy(statuses: &[InstanceStatus], m: &Member, next: &Topology) -> bool {
+/// A member is healthy when its host is live, its database is reachable, it has seen the
+/// current epoch, and its role matches the topology: the primary is Primary, and each
+/// replica is a Replica that replicates from the primary.
+fn member_healthy(
+    statuses: &[InstanceStatus],
+    live_hosts: &HashSet<&str>,
+    m: &Member,
+    next: &Topology,
+) -> bool {
+    // A status outlives its host, so a good-looking status alone proves nothing.
+    if !live_hosts.contains(m.host.as_str()) {
+        return false;
+    }
     let Some(s) = member_status(statuses, m) else {
         return false;
     };
@@ -203,6 +235,17 @@ mod tests {
     use super::*;
     use common::ReplicationMode;
     use serde_json::json;
+
+    /// `super::plan` with port 6500 free. Tests about ports call `super::plan` directly.
+    fn plan(
+        spec: &ClusterSpec,
+        topo: &Topology,
+        statuses: &[InstanceStatus],
+        live: &[HostInfo],
+        commands: &[(String, AgentCommand)],
+    ) -> Plan {
+        super::plan(spec, topo, statuses, live, commands, Some(6500))
+    }
 
     fn spec(replicas: u32, deleting: bool) -> ClusterSpec {
         ClusterSpec {
@@ -286,6 +329,8 @@ mod tests {
         assert_eq!(hosts, ["h1", "h2", "h3"], "distinct hosts, sorted order");
         assert_eq!(p.topology.primary.as_deref(), Some("orders-0"));
         assert_eq!(p.topology.members[0].host, "h1");
+        assert_eq!(p.primary_put.as_deref(), Some("orders-0"));
+        assert_eq!(p.topology.writer_port, 6500);
         assert_eq!(p.commands.len(), 3);
         assert_eq!(
             action_of(&p.commands, "orders-0"),
@@ -313,7 +358,72 @@ mod tests {
         assert_eq!(p.topology, fresh());
         assert!(p.commands.is_empty());
         assert!(p.delete_keys.is_empty());
+        assert_eq!(p.primary_put, None);
         assert!(!p.changed);
+    }
+
+    #[test]
+    fn no_free_port_places_nothing() {
+        let live = [host("h1"), host("h2"), host("h3")];
+        let p = super::plan(&spec(2, false), &fresh(), &[], &live, &[], None);
+        assert_eq!(p.topology, fresh());
+        assert!(p.commands.is_empty());
+        assert_eq!(p.primary_put, None);
+        assert!(!p.changed);
+    }
+
+    #[test]
+    fn an_assigned_port_is_kept() {
+        let first = placed();
+        let live = [host("h1"), host("h2"), host("h3")];
+        let p = super::plan(
+            &spec(2, false),
+            &first.topology,
+            &[],
+            &live,
+            &first.commands,
+            Some(6501),
+        );
+        assert_eq!(p.topology.writer_port, 6500);
+        assert!(!p.changed);
+    }
+
+    #[test]
+    fn placed_topology_without_a_port_gets_one_and_a_primary_key() {
+        let first = placed();
+        let mut old = first.topology.clone();
+        old.writer_port = 0;
+        let live = [host("h1"), host("h2"), host("h3")];
+        let p = super::plan(&spec(2, false), &old, &[], &live, &first.commands, Some(6507));
+        assert_eq!(p.topology.writer_port, 6507);
+        assert_eq!(p.topology.members, old.members);
+        assert_eq!(p.primary_put.as_deref(), Some("orders-0"));
+        assert!(p.changed);
+    }
+
+    #[test]
+    fn not_available_without_a_port() {
+        let first = placed();
+        let mut old = first.topology.clone();
+        old.writer_port = 0;
+        let live = [host("h1"), host("h2"), host("h3")];
+        let p = super::plan(
+            &spec(2, false),
+            &old,
+            &healthy_statuses(),
+            &live,
+            &first.commands,
+            None,
+        );
+        assert_eq!(p.topology.phase, ClusterPhase::Creating);
+    }
+
+    #[test]
+    fn lowest_free_port_skips_used_ports() {
+        let used = HashSet::from([6500, 6502]);
+        assert_eq!(lowest_free_port(&(6500..=6502), &used), Some(6501));
+        let full = HashSet::from([6500, 6501]);
+        assert_eq!(lowest_free_port(&(6500..=6501), &full), None);
     }
 
     #[test]
@@ -330,6 +440,7 @@ mod tests {
         assert!(!second.changed);
         assert_eq!(second.topology, first.topology);
         assert_eq!(second.commands, first.commands);
+        assert_eq!(second.primary_put, None, "the primary key is written once");
         assert!(second.delete_keys.is_empty());
     }
 
@@ -346,6 +457,21 @@ mod tests {
         );
         assert_eq!(p.topology.phase, ClusterPhase::Available);
         assert!(p.changed);
+    }
+
+    #[test]
+    fn stays_creating_when_a_member_host_is_dead() {
+        let first = placed();
+        // h3 is gone, but the last status of orders-2 still looks healthy.
+        let live = [host("h1"), host("h2")];
+        let p = plan(
+            &spec(2, false),
+            &first.topology,
+            &healthy_statuses(),
+            &live,
+            &first.commands,
+        );
+        assert_eq!(p.topology.phase, ClusterPhase::Creating);
     }
 
     #[test]
@@ -421,7 +547,9 @@ mod tests {
         assert!(p.commands.is_empty());
         assert!(p.delete_keys.contains(&keys::spec("orders")));
         assert!(p.delete_keys.contains(&keys::topology("orders")));
+        assert!(p.delete_keys.contains(&keys::primary("orders")));
         assert!(p.delete_keys.contains(&keys::status("orders", "orders-1")));
+        assert_eq!(p.primary_put, None);
         for (key, _) in &first.commands {
             assert!(p.delete_keys.contains(key), "{key}");
         }
@@ -451,8 +579,8 @@ mod tests {
 
     #[test]
     fn deleting_with_a_dead_member_does_not_loop() {
-        // orders-2 sits on h3, which is dead. Its Run command stays stored and is never
-        // planned again. The second pass must report no change.
+        // orders-2 sits on h3, which is dead. It gets Stop like the others, replacing its
+        // stored Run. The second pass must report no change.
         let first = placed();
         let live = [host("h1"), host("h2")];
         let statuses = vec![
@@ -468,10 +596,12 @@ mod tests {
             &first.commands,
         );
         assert!(pass1.changed);
-        assert_eq!(pass1.commands.len(), 2, "Stop for the two live members");
+        assert_eq!(pass1.commands.len(), 3, "Stop for every member");
+        for (_, c) in &pass1.commands {
+            assert_eq!(c.action, CommandAction::Stop);
+        }
 
-        // Apply pass 1: planned commands replace stored ones at their keys, and the
-        // dead member keeps its stored Run.
+        // Apply pass 1: planned commands replace stored ones at their keys.
         let mut stored = first.commands.clone();
         for (key, cmd) in &pass1.commands {
             if let Some(slot) = stored.iter_mut().find(|(k, _)| k == key) {

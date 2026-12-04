@@ -29,6 +29,7 @@ Configuration (environment variables):
 | ---------------- | ----------------------- | ---------------------------------------------------- |
 | `MINIRDS_ETCD`   | `http://127.0.0.1:2379` | Comma-separated etcd endpoints                       |
 | `MINIRDS_LISTEN` | `127.0.0.1:8080`        | Address for the HTTP API                             |
+| `MINIRDS_PORT_RANGE` | `6500-6599`         | Writer ports handed out to clusters, both ends included |
 | `RUST_LOG`       | `info`                  | Log filter, e.g. `RUST_LOG=debug`                    |
 
 ## Try it with curl
@@ -57,8 +58,10 @@ Responses are flat and use the same field names as the request:
 
 ```json
 {"name": "orders", "replicas": 2, "mode": "async", "restore": null,
- "deleting": false, "phase": "creating"}
+ "deleting": false, "phase": "creating", "writer_port": null}
 ```
+
+`writer_port` is `null` until the reconciler places the cluster.
 
 `phase` is one of `creating | available | failing_over | deleting`. It comes from
 `topology.phase`. Only `creating`, `available`, and `deleting` are set in this step.
@@ -75,18 +78,26 @@ does the following:
 - Places the primary on the first host, and standbys on the next `N` hosts.
 - Names instances `{cluster}-{ordinal}`, with ordinals from 0 in the order placed.
 - Sets `topology.epoch` to 1, and `topology.primary` to the primary instance.
+- Sets `topology.writer_port` to the lowest port in `MINIRDS_PORT_RANGE` that no cluster
+  holds. A deleted cluster frees its port once it is removed.
+- Writes the primary's instance id to `/minirds/clusters/{c}/primary`, as plain text, in
+  the same transaction as the topology.
 
-With fewer than `N + 1` live hosts, nothing is placed and the cluster stays `creating`.
+With fewer than `N + 1` live hosts, or no free port, nothing is placed and the cluster stays
+`creating`. A topology placed earlier without a port gets a port and its `primary` key on a
+later pass.
+
+**Known gap:** a port is only unique while one controller reconciles. Each transaction
+guards its own cluster's topology, so two controllers running at once could give the same
+port to two clusters. This needs leader election or a per-port claim key.
 
 ## Phases
 
-- **creating → available.** A cluster becomes `available` once every member has a status
-  with all of these: `db_reachable` true, `epoch_seen` equal to the topology epoch, role
+- **creating → available.** A cluster becomes `available` once it has a writer port, and
+  every member is on a live host and has a status with all of these: `db_reachable` true, `epoch_seen` equal to the topology epoch, role
   `primary` for the primary, and role `replica` with `upstream` set to the primary for each
   standby.
 - **deleting.** Set by a delete request. The cluster stays in `deleting` until removal.
-- **Known gap:** the `available` check does not look at host liveness yet. A stale status
-  from a host that has died could still satisfy it. This will be handled with failover.
 
 ## Commands
 
@@ -108,14 +119,21 @@ The action is nested under `action`. Its own tag is `action`. The primary's `Run
 `"role":"primary"` and `"upstream":null`. `Stop` and `Destroy` have only the tag,
 for example `{"action":"stop"}`.
 
-When a cluster is deleting, each member on a live host gets a `Stop` command. A command
-for an instance that is no longer a member is deleted.
+When a cluster is deleting, every member gets a `Stop` command, including a member on a
+host that is not live. A command for an instance that is no longer a member is deleted.
 
 ## Deletion
 
 A deleted cluster is removed once every member is either stopped (its status role is
 `stopped`) or on a host that is not live. Removal deletes these exact keys: the spec, the
-topology, every status of the cluster, and every command of the cluster.
+topology, the `primary` key, every status of the cluster, and every command of the cluster.
+
+Because removal deletes the commands, a host that comes back after the removal finds no
+command for its old instance.
+
+**Pending agreement with Friend B:** deleting `status/*` keys at removal is current
+behaviour, although agents own and write those keys. The alternative is that the agent
+deletes its own status after it stops, and the controller leaves `status/*` alone.
 
 ## Inspect etcd directly
 
@@ -128,6 +146,7 @@ Key layout (defined only in `crates/common/src/keys.rs`):
 ```
 /minirds/clusters/{c}/spec                 ClusterSpec (written by the controller)
 /minirds/clusters/{c}/topology             Topology, including phase (controller)
+/minirds/clusters/{c}/primary              Primary's instance id, plain text (controller)
 /minirds/clusters/{c}/status/{instance}    InstanceStatus (written by agents)
 /minirds/hosts/{h}                         HostInfo (written by agents, leased)
 /minirds/commands/{h}/{instance}           AgentCommand (written by the controller)
@@ -157,12 +176,13 @@ once placement happens.
 - **The reconciler is level-triggered.** It watches `/minirds/clusters/` and wakes on each
   event or every 5 s. Each wake re-reads everything, so a missed watch event is caught on
   the next tick. If the watch breaks, it is re-created.
-- **`writer_port` is 0 (unassigned)** until the proxy's port is decided.
+- **`writer_port` is 0 in etcd while unassigned.** The API shows that as `null`.
 - **Keys are never hardcoded in the controller.** Use `common::keys`. Cluster IDs are
   extracted from keys with `keys::cluster_of`, not string suffix matching.
-- **The controller never writes `status/*` or `hosts/*`.** Agents own those keys.
+- **The controller never puts `status/*` or `hosts/*`.** Agents own those keys. The one
+  exception to leaving them alone is that cluster removal deletes the cluster's `status/*`
+  keys (see Deletion).
 
 ## Not in this step
 
-Failover, restore, rebuild, workflows, the proxy's writer endpoint, and the host liveness
-check for `available`.
+Failover, restore, rebuild, workflows, and the proxy's writer endpoint.

@@ -6,6 +6,7 @@
 //! |---|---|
 //! | `hosts/{h}` | the agent's lease, so a dead agent disappears on its own |
 //! | `clusters/{c}/spec`, `clusters/{c}/topology` | none |
+//! | `clusters/{c}/primary` | none, the value is the primary's instance id as plain text |
 //! | `clusters/{c}/status/{i}` | none, see below |
 //! | `workflows/{id}` | none |
 //! | `locks/failover/{c}`, `controller/leader` | the controller's session lease |
@@ -51,6 +52,11 @@ pub fn spec(c: &str) -> String {
 pub fn topology(c: &str) -> String {
     format!("{}topology", cluster_prefix(c))
 }
+/// The instance id of the cluster's primary, stored as plain text (not JSON). The proxy
+/// follows this key.
+pub fn primary(c: &str) -> String {
+    format!("{}primary", cluster_prefix(c))
+}
 pub fn status(c: &str, i: &str) -> String {
     format!("{}{i}", status_prefix(c))
 }
@@ -75,6 +81,7 @@ mod tests {
             "/minirds/clusters/orders/status/orders-2"
         );
         assert_eq!(failover_lock("orders"), "/minirds/locks/failover/orders");
+        assert_eq!(primary("orders"), "/minirds/clusters/orders/primary");
     }
 
     #[test]
@@ -102,6 +109,7 @@ mod tests {
         for key in [
             spec("orders"),
             topology("orders"),
+            primary("orders"),
             status("orders", "orders-0"),
         ] {
             assert!(key.starts_with(&p), "{key}");

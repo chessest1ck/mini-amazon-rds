@@ -10,13 +10,27 @@ use etcd_client::{Client, Compare, CompareOp, GetOptions, KeyValue, Txn, TxnOp, 
 
 use crate::plan::Plan;
 
-/// `writer_port` stays 0 (unassigned) until the proxy's port is decided.
+/// A new cluster has no writer port. The reconciler assigns one at placement.
 const WRITER_PORT_UNASSIGNED: u16 = 0;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClusterRecord {
     pub spec: ClusterSpec,
     pub phase: Option<ClusterPhase>,
+    /// `None` until the reconciler assigns one.
+    pub writer_port: Option<u16>,
+}
+
+fn assigned_port(port: u16) -> Option<u16> {
+    (port != WRITER_PORT_UNASSIGNED).then_some(port)
+}
+
+fn record(spec: ClusterSpec, topo: Option<&Topology>) -> ClusterRecord {
+    ClusterRecord {
+        spec,
+        phase: topo.map(|t| t.phase),
+        writer_port: topo.and_then(|t| assigned_port(t.writer_port)),
+    }
 }
 
 #[derive(Debug)]
@@ -103,10 +117,7 @@ pub async fn create_cluster(
 
     let resp = kv.txn(txn).await?;
     if resp.succeeded() {
-        return Ok(CreateOutcome::Created(ClusterRecord {
-            spec,
-            phase: Some(topo.phase),
-        }));
+        return Ok(CreateOutcome::Created(record(spec, Some(&topo))));
     }
 
     // Else-branch: the two Get ops, in order (spec, topology).
@@ -117,11 +128,8 @@ pub async fn create_cluster(
         }
     }
     let mut assembled = assemble(&kvs)?;
-    match assembled
-        .remove(&spec.id)
-        .and_then(|p| p.spec.map(|s| (s, p.phase)))
-    {
-        Some((spec, phase)) => Ok(CreateOutcome::Existing(ClusterRecord { spec, phase })),
+    match assembled.remove(&spec.id).and_then(Partial::into_record) {
+        Some(record) => Ok(CreateOutcome::Existing(record)),
         // The txn failed, so a spec exists, but the read did not return it.
         None => Err(StoreError::Inconsistent(format!(
             "create of {:?} failed but its spec was not returned",
@@ -140,12 +148,7 @@ pub async fn get_cluster(client: &Client, name: &str) -> Result<Option<ClusterRe
         )
         .await?;
     let mut assembled = assemble(resp.kvs())?;
-    Ok(assembled.remove(name).and_then(|p| {
-        p.spec.map(|spec| ClusterRecord {
-            spec,
-            phase: p.phase,
-        })
-    }))
+    Ok(assembled.remove(name).and_then(Partial::into_record))
 }
 
 /// List all clusters that have a spec. One range read over `CLUSTERS_PREFIX`.
@@ -156,12 +159,7 @@ pub async fn list_clusters(client: &Client) -> Result<Vec<ClusterRecord>, StoreE
         .await?;
     Ok(assemble(resp.kvs())?
         .into_values()
-        .filter_map(|p| {
-            p.spec.map(|spec| ClusterRecord {
-                spec,
-                phase: p.phase,
-            })
-        })
+        .filter_map(Partial::into_record)
         .collect())
 }
 
@@ -247,13 +245,21 @@ pub async fn apply_plan(
     let topo_key = keys::topology(cluster);
     let deletes: BTreeSet<&str> = plan.delete_keys.iter().map(String::as_str).collect();
 
-    let mut ops = Vec::new();
+    // Sized for the topology, the primary key, every command and every delete. Each put is
+    // checked against `deletes` before its value is built, so nothing is serialized in vain.
+    let mut ops = Vec::with_capacity(2 + plan.commands.len() + deletes.len());
     if !deletes.contains(topo_key.as_str()) {
         ops.push(TxnOp::put(
             topo_key.clone(),
             serde_json::to_vec(&plan.topology)?,
             None,
         ));
+    }
+    if let Some(instance) = &plan.primary_put {
+        let key = keys::primary(cluster);
+        if !deletes.contains(key.as_str()) {
+            ops.push(TxnOp::put(key, instance.as_bytes().to_vec(), None));
+        }
     }
     for (key, cmd) in &plan.commands {
         if !deletes.contains(key.as_str()) {
@@ -307,10 +313,7 @@ pub async fn mark_deleting(client: &Client, name: &str) -> Result<DeleteOutcome,
     let spec: ClusterSpec = serde_json::from_slice(spec_kv.value())?;
     let topo: Topology = serde_json::from_slice(topo_kv.value())?;
     if spec.deleting {
-        return Ok(DeleteOutcome::AlreadyDeleting(ClusterRecord {
-            spec,
-            phase: Some(topo.phase),
-        }));
+        return Ok(DeleteOutcome::AlreadyDeleting(record(spec, Some(&topo))));
     }
 
     let mut marked_spec = spec;
@@ -330,16 +333,23 @@ pub async fn mark_deleting(client: &Client, name: &str) -> Result<DeleteOutcome,
     if !kv.txn(txn).await?.succeeded() {
         return Ok(DeleteOutcome::Conflict);
     }
-    Ok(DeleteOutcome::Marked(ClusterRecord {
-        spec: marked_spec,
-        phase: Some(ClusterPhase::Deleting),
-    }))
+    Ok(DeleteOutcome::Marked(record(
+        marked_spec,
+        Some(&marked_topo),
+    )))
 }
 
 #[derive(Default)]
 struct Partial {
     spec: Option<ClusterSpec>,
-    phase: Option<ClusterPhase>,
+    topology: Option<Topology>,
+}
+
+impl Partial {
+    /// `None` when there is no spec, so there is no cluster to report.
+    fn into_record(self) -> Option<ClusterRecord> {
+        self.spec.map(|spec| record(spec, self.topology.as_ref()))
+    }
 }
 
 /// Group raw KVs by cluster id. Only the exact `spec` and `topology` keys are decoded, so
@@ -355,8 +365,7 @@ fn assemble(kvs: &[KeyValue]) -> Result<BTreeMap<String, Partial>, StoreError> {
         if key == keys::spec(&id) {
             out.entry(id).or_default().spec = Some(serde_json::from_slice(kv.value())?);
         } else if key == keys::topology(&id) {
-            let topo: Topology = serde_json::from_slice(kv.value())?;
-            out.entry(id).or_default().phase = Some(topo.phase);
+            out.entry(id).or_default().topology = Some(serde_json::from_slice(kv.value())?);
         }
     }
     Ok(out)
