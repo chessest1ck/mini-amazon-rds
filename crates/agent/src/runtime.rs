@@ -25,7 +25,7 @@ pub const NETWORK: &str = "minirds";
 const DATA_DIR: &str = "/var/lib/postgresql/data";
 
 /// Everything needed to create one Postgres container.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct InstanceSpec {
     pub instance: InstanceId,
     pub cluster: ClusterId,
