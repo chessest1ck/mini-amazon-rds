@@ -25,7 +25,12 @@ async fn main() {
             std::process::exit(2);
         }
     };
-    info!(endpoints = ?cfg.etcd_endpoints, listen = %cfg.listen_addr, "starting controller");
+    info!(
+        endpoints = ?cfg.etcd_endpoints,
+        listen = %cfg.listen_addr,
+        ports = ?cfg.port_range,
+        "starting controller"
+    );
 
     let client = match etcd::connect(&cfg.etcd_endpoints).await {
         Ok(c) => c,
@@ -36,7 +41,7 @@ async fn main() {
     };
     info!("connected to etcd");
 
-    tokio::spawn(reconciler::run(client.clone()));
+    tokio::spawn(reconciler::run(client.clone(), cfg.port_range.clone()));
 
     let listener = match tokio::net::TcpListener::bind(cfg.listen_addr).await {
         Ok(l) => l,

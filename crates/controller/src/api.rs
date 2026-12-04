@@ -54,12 +54,14 @@ pub struct ClusterView {
     pub restore: Option<RestoreSource>,
     pub deleting: bool,
     pub phase: Option<ClusterPhase>,
+    /// The port the proxy listens on for this cluster's writes. `null` until assigned.
+    pub writer_port: Option<u16>,
 }
 
 impl From<ClusterRecord> for ClusterView {
     fn from(r: ClusterRecord) -> Self {
         let ClusterSpec { id, replicas, mode, restore, deleting } = r.spec;
-        Self { name: id, replicas, mode, restore, deleting, phase: r.phase }
+        Self { name: id, replicas, mode, restore, deleting, phase: r.phase, writer_port: r.writer_port }
     }
 }
 

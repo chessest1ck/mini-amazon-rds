@@ -10,13 +10,19 @@ use etcd_client::{Client, Compare, CompareOp, GetOptions, KeyValue, Txn, TxnOp, 
 
 use crate::plan::Plan;
 
-/// `writer_port` stays 0 (unassigned) until the proxy's port is decided.
+/// A new cluster has no writer port. The reconciler assigns one at placement.
 const WRITER_PORT_UNASSIGNED: u16 = 0;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClusterRecord {
     pub spec: ClusterSpec,
     pub phase: Option<ClusterPhase>,
+    /// `None` until the reconciler assigns one.
+    pub writer_port: Option<u16>,
+}
+
+fn assigned_port(port: u16) -> Option<u16> {
+    (port != WRITER_PORT_UNASSIGNED).then_some(port)
 }
 
 #[derive(Debug)]
@@ -106,6 +112,7 @@ pub async fn create_cluster(
         return Ok(CreateOutcome::Created(ClusterRecord {
             spec,
             phase: Some(topo.phase),
+            writer_port: assigned_port(topo.writer_port),
         }));
     }
 
@@ -117,11 +124,8 @@ pub async fn create_cluster(
         }
     }
     let mut assembled = assemble(&kvs)?;
-    match assembled
-        .remove(&spec.id)
-        .and_then(|p| p.spec.map(|s| (s, p.phase)))
-    {
-        Some((spec, phase)) => Ok(CreateOutcome::Existing(ClusterRecord { spec, phase })),
+    match assembled.remove(&spec.id).and_then(Partial::into_record) {
+        Some(record) => Ok(CreateOutcome::Existing(record)),
         // The txn failed, so a spec exists, but the read did not return it.
         None => Err(StoreError::Inconsistent(format!(
             "create of {:?} failed but its spec was not returned",
@@ -140,12 +144,7 @@ pub async fn get_cluster(client: &Client, name: &str) -> Result<Option<ClusterRe
         )
         .await?;
     let mut assembled = assemble(resp.kvs())?;
-    Ok(assembled.remove(name).and_then(|p| {
-        p.spec.map(|spec| ClusterRecord {
-            spec,
-            phase: p.phase,
-        })
-    }))
+    Ok(assembled.remove(name).and_then(Partial::into_record))
 }
 
 /// List all clusters that have a spec. One range read over `CLUSTERS_PREFIX`.
@@ -156,12 +155,7 @@ pub async fn list_clusters(client: &Client) -> Result<Vec<ClusterRecord>, StoreE
         .await?;
     Ok(assemble(resp.kvs())?
         .into_values()
-        .filter_map(|p| {
-            p.spec.map(|spec| ClusterRecord {
-                spec,
-                phase: p.phase,
-            })
-        })
+        .filter_map(Partial::into_record)
         .collect())
 }
 
@@ -316,6 +310,7 @@ pub async fn mark_deleting(client: &Client, name: &str) -> Result<DeleteOutcome,
         return Ok(DeleteOutcome::AlreadyDeleting(ClusterRecord {
             spec,
             phase: Some(topo.phase),
+            writer_port: assigned_port(topo.writer_port),
         }));
     }
 
@@ -323,6 +318,7 @@ pub async fn mark_deleting(client: &Client, name: &str) -> Result<DeleteOutcome,
     marked_spec.deleting = true;
     let mut marked_topo = topo;
     marked_topo.phase = ClusterPhase::Deleting;
+    let writer_port = assigned_port(marked_topo.writer_port);
 
     let txn = Txn::new()
         .when([
@@ -339,6 +335,7 @@ pub async fn mark_deleting(client: &Client, name: &str) -> Result<DeleteOutcome,
     Ok(DeleteOutcome::Marked(ClusterRecord {
         spec: marked_spec,
         phase: Some(ClusterPhase::Deleting),
+        writer_port,
     }))
 }
 
@@ -346,6 +343,18 @@ pub async fn mark_deleting(client: &Client, name: &str) -> Result<DeleteOutcome,
 struct Partial {
     spec: Option<ClusterSpec>,
     phase: Option<ClusterPhase>,
+    writer_port: Option<u16>,
+}
+
+impl Partial {
+    /// `None` when there is no spec, so there is no cluster to report.
+    fn into_record(self) -> Option<ClusterRecord> {
+        self.spec.map(|spec| ClusterRecord {
+            spec,
+            phase: self.phase,
+            writer_port: self.writer_port,
+        })
+    }
 }
 
 /// Group raw KVs by cluster id. Only the exact `spec` and `topology` keys are decoded, so
@@ -362,7 +371,9 @@ fn assemble(kvs: &[KeyValue]) -> Result<BTreeMap<String, Partial>, StoreError> {
             out.entry(id).or_default().spec = Some(serde_json::from_slice(kv.value())?);
         } else if key == keys::topology(&id) {
             let topo: Topology = serde_json::from_slice(kv.value())?;
-            out.entry(id).or_default().phase = Some(topo.phase);
+            let entry = out.entry(id).or_default();
+            entry.phase = Some(topo.phase);
+            entry.writer_port = assigned_port(topo.writer_port);
         }
     }
     Ok(out)

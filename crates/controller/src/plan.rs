@@ -2,11 +2,12 @@
 //! commands agents should run, and the keys to delete. No etcd calls happen here; the
 //! reconciler applies the result.
 //!
-//! Inputs for one cluster: its spec, its topology, its statuses, the live hosts, and the
-//! stored commands. Callers pass statuses for this cluster only. Commands may include
+//! Inputs for one cluster: its spec, its topology, its statuses, the live hosts, the
+//! stored commands, and a writer port that no cluster uses yet. Callers pass statuses for this cluster only. Commands may include
 //! other clusters; only commands whose `cluster` is this cluster are looked at.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::RangeInclusive;
 
 use common::{
     AgentCommand, ClusterPhase, ClusterSpec, CommandAction, HostInfo, InstanceStatus, Member,
@@ -20,7 +21,7 @@ pub struct Plan {
     /// The commands this cluster should have now, as (key, command) pairs.
     pub commands: Vec<(String, AgentCommand)>,
     /// The instance id to write to the cluster's `primary` key, in the same transaction as
-    /// the topology. Set only when this plan places the primary.
+    /// the topology. Set only when this plan places the primary or assigns the writer port.
     pub primary_put: Option<String>,
     /// Exact keys to delete. Filled when a deleted cluster is fully stopped, and for stored
     /// commands that point at an instance that is not a member.
@@ -37,6 +38,7 @@ pub fn plan(
     statuses: &[InstanceStatus],
     live: &[HostInfo],
     commands: &[(String, AgentCommand)],
+    free_port: Option<u16>,
 ) -> Plan {
     let cluster = spec.id.as_str();
     let live_hosts: HashSet<&str> = live.iter().map(|h| h.host.as_str()).collect();
@@ -72,8 +74,13 @@ pub fn plan(
             }
         }
     } else {
-        if next.phase == ClusterPhase::Creating && next.members.is_empty() {
+        // Without a free port nothing is placed: the cluster could not be reached.
+        if next.phase == ClusterPhase::Creating && next.members.is_empty() && free_port.is_some() {
             place(&mut next, cluster, spec.replicas, live);
+        }
+        // Covers a new placement, and a topology that was placed before ports were assigned.
+        if next.writer_port == 0 && !next.members.is_empty() {
+            next.writer_port = free_port.unwrap_or(0);
         }
         for m in next.members.clone() {
             let action = run_action(&next, &m, spec.mode);
@@ -81,6 +88,7 @@ pub fn plan(
         }
         if next.phase == ClusterPhase::Creating
             && !next.members.is_empty()
+            && next.writer_port != 0
             && next
                 .members
                 .iter()
@@ -101,7 +109,8 @@ pub fn plan(
         }
     }
 
-    let primary_put = if next.primary != topo.primary {
+    // A topology stored without a port also has no primary key yet, so write it then too.
+    let primary_put = if next.primary != topo.primary || next.writer_port != topo.writer_port {
         next.primary.clone()
     } else {
         None
@@ -122,6 +131,11 @@ pub fn plan(
         delete_keys,
         changed,
     }
+}
+
+/// The lowest port in `range` that is not in `used`.
+pub fn lowest_free_port(range: &RangeInclusive<u16>, used: &HashSet<u16>) -> Option<u16> {
+    range.clone().find(|p| !used.contains(p))
 }
 
 /// First placement: primary on the first sorted live host, then `replicas` standbys on the
@@ -222,6 +236,17 @@ mod tests {
     use common::ReplicationMode;
     use serde_json::json;
 
+    /// `super::plan` with port 6500 free. Tests about ports call `super::plan` directly.
+    fn plan(
+        spec: &ClusterSpec,
+        topo: &Topology,
+        statuses: &[InstanceStatus],
+        live: &[HostInfo],
+        commands: &[(String, AgentCommand)],
+    ) -> Plan {
+        super::plan(spec, topo, statuses, live, commands, Some(6500))
+    }
+
     fn spec(replicas: u32, deleting: bool) -> ClusterSpec {
         ClusterSpec {
             id: "orders".into(),
@@ -305,6 +330,7 @@ mod tests {
         assert_eq!(p.topology.primary.as_deref(), Some("orders-0"));
         assert_eq!(p.topology.members[0].host, "h1");
         assert_eq!(p.primary_put.as_deref(), Some("orders-0"));
+        assert_eq!(p.topology.writer_port, 6500);
         assert_eq!(p.commands.len(), 3);
         assert_eq!(
             action_of(&p.commands, "orders-0"),
@@ -334,6 +360,70 @@ mod tests {
         assert!(p.delete_keys.is_empty());
         assert_eq!(p.primary_put, None);
         assert!(!p.changed);
+    }
+
+    #[test]
+    fn no_free_port_places_nothing() {
+        let live = [host("h1"), host("h2"), host("h3")];
+        let p = super::plan(&spec(2, false), &fresh(), &[], &live, &[], None);
+        assert_eq!(p.topology, fresh());
+        assert!(p.commands.is_empty());
+        assert_eq!(p.primary_put, None);
+        assert!(!p.changed);
+    }
+
+    #[test]
+    fn an_assigned_port_is_kept() {
+        let first = placed();
+        let live = [host("h1"), host("h2"), host("h3")];
+        let p = super::plan(
+            &spec(2, false),
+            &first.topology,
+            &[],
+            &live,
+            &first.commands,
+            Some(6501),
+        );
+        assert_eq!(p.topology.writer_port, 6500);
+        assert!(!p.changed);
+    }
+
+    #[test]
+    fn placed_topology_without_a_port_gets_one_and_a_primary_key() {
+        let first = placed();
+        let mut old = first.topology.clone();
+        old.writer_port = 0;
+        let live = [host("h1"), host("h2"), host("h3")];
+        let p = super::plan(&spec(2, false), &old, &[], &live, &first.commands, Some(6507));
+        assert_eq!(p.topology.writer_port, 6507);
+        assert_eq!(p.topology.members, old.members);
+        assert_eq!(p.primary_put.as_deref(), Some("orders-0"));
+        assert!(p.changed);
+    }
+
+    #[test]
+    fn not_available_without_a_port() {
+        let first = placed();
+        let mut old = first.topology.clone();
+        old.writer_port = 0;
+        let live = [host("h1"), host("h2"), host("h3")];
+        let p = super::plan(
+            &spec(2, false),
+            &old,
+            &healthy_statuses(),
+            &live,
+            &first.commands,
+            None,
+        );
+        assert_eq!(p.topology.phase, ClusterPhase::Creating);
+    }
+
+    #[test]
+    fn lowest_free_port_skips_used_ports() {
+        let used = HashSet::from([6500, 6502]);
+        assert_eq!(lowest_free_port(&(6500..=6502), &used), Some(6501));
+        let full = HashSet::from([6500, 6501]);
+        assert_eq!(lowest_free_port(&(6500..=6501), &full), None);
     }
 
     #[test]
