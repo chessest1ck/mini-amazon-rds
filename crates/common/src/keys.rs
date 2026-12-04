@@ -9,6 +9,7 @@
 //! | `clusters/{c}/status/{i}` | none, see below |
 //! | `workflows/{id}` | none |
 //! | `locks/failover/{c}`, `controller/leader` | the controller's session lease |
+//! | `commands/{h}/{i}` | none, the reconciler owns and rewrites them |
 //!
 //! `status/{i}` has no lease on purpose. The controller needs a replica's last
 //! LSN during failover, so it must survive an agent restart. A status key
@@ -17,10 +18,20 @@
 pub const HOSTS_PREFIX: &str = "/minirds/hosts/";
 pub const CLUSTERS_PREFIX: &str = "/minirds/clusters/";
 pub const WORKFLOWS_PREFIX: &str = "/minirds/workflows/";
+pub const COMMANDS_PREFIX: &str = "/minirds/commands/";
 pub const LEADER: &str = "/minirds/controller/leader";
 
 pub fn host(h: &str) -> String {
     format!("{HOSTS_PREFIX}{h}")
+}
+/// Range prefix for every command addressed to one host. The trailing `/` keeps
+/// `h1` from matching `h10`.
+pub fn commands_prefix(h: &str) -> String {
+    format!("{COMMANDS_PREFIX}{h}/")
+}
+/// The command key for one instance on one host.
+pub fn command(h: &str, i: &str) -> String {
+    format!("{}{i}", commands_prefix(h))
 }
 /// Range prefix for every key of one cluster. Use this to delete a cluster:
 /// the trailing `/` keeps `orders` from also matching `orders2` or `orders-eu`.
@@ -59,7 +70,10 @@ mod tests {
 
     #[test]
     fn keys_layout() {
-        assert_eq!(status("orders", "orders-2"), "/minirds/clusters/orders/status/orders-2");
+        assert_eq!(
+            status("orders", "orders-2"),
+            "/minirds/clusters/orders/status/orders-2"
+        );
         assert_eq!(failover_lock("orders"), "/minirds/locks/failover/orders");
     }
 
@@ -73,10 +87,23 @@ mod tests {
     }
 
     #[test]
+    fn command_keys_and_host_prefix() {
+        assert_eq!(command("h1", "orders-0"), "/minirds/commands/h1/orders-0");
+        assert_eq!(commands_prefix("h1"), "/minirds/commands/h1/");
+        // A prefix for host h1 must not match host h10.
+        assert!(!command("h10", "x-0").starts_with(&commands_prefix("h1")));
+        assert!(command("h1", "x-0").starts_with(&commands_prefix("h1")));
+    }
+
+    #[test]
     fn cluster_prefix_covers_only_its_own_cluster() {
         let p = cluster_prefix("orders");
         assert_eq!(p, "/minirds/clusters/orders/");
-        for key in [spec("orders"), topology("orders"), status("orders", "orders-0")] {
+        for key in [
+            spec("orders"),
+            topology("orders"),
+            status("orders", "orders-0"),
+        ] {
             assert!(key.starts_with(&p), "{key}");
         }
         for other in ["orders2", "orders-eu"] {

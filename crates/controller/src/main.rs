@@ -1,6 +1,7 @@
 mod api;
 mod config;
 mod etcd;
+mod plan;
 mod reconciler;
 mod store;
 

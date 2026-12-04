@@ -89,6 +89,28 @@ pub struct HostInfo {
     pub agent_url: String,
 }
 
+/// What the controller asks an agent to do with one instance.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum CommandAction {
+    Run {
+        role: Role,
+        upstream: Option<InstanceId>,
+        mode: ReplicationMode,
+    },
+    Stop,
+    Destroy,
+}
+
+/// A command for one instance, stored at `keys::command(host, instance)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCommand {
+    pub cluster: ClusterId,
+    pub instance: InstanceId,
+    pub epoch: u64,
+    pub action: CommandAction,
+}
+
 #[derive(Hash, Eq, PartialEq, Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkflowKind {
@@ -153,7 +175,10 @@ mod tests {
             id: "orders".into(),
             replicas: 2,
             mode: ReplicationMode::Sync,
-            restore: Some(RestoreSource { from_cluster: "old".into(), target_time: Some(Utc::now()) }),
+            restore: Some(RestoreSource {
+                from_cluster: "old".into(),
+                target_time: Some(Utc::now()),
+            }),
             deleting: false,
         };
         let s = serde_json::to_string(&spec).unwrap();
@@ -163,7 +188,10 @@ mod tests {
 
     #[test]
     fn mode_serializes_snake_case() {
-        assert_eq!(serde_json::to_string(&ReplicationMode::Sync).unwrap(), "\"sync\"");
+        assert_eq!(
+            serde_json::to_string(&ReplicationMode::Sync).unwrap(),
+            "\"sync\""
+        );
         assert_eq!(serde_json::to_string(&Role::Fenced).unwrap(), "\"fenced\"");
     }
 
@@ -179,7 +207,10 @@ mod tests {
                 phase,
                 epoch: 1,
                 primary: Some("orders-0".into()),
-                members: vec![Member { instance: "orders-0".into(), host: "host1".into() }],
+                members: vec![Member {
+                    instance: "orders-0".into(),
+                    host: "host1".into(),
+                }],
                 sync_names: vec![],
                 writer_port: 6500,
                 next_ordinal: 1,
@@ -209,6 +240,49 @@ mod tests {
         assert_eq!(v["replay_lsn"], 150);
         assert!(v.get("lsn").is_none());
         assert_eq!(serde_json::from_value::<InstanceStatus>(v).unwrap(), status);
+    }
+
+    #[test]
+    fn command_action_round_trips_and_tags() {
+        let run = CommandAction::Run {
+            role: Role::Primary,
+            upstream: None,
+            mode: ReplicationMode::Async,
+        };
+        let v = serde_json::to_value(&run).unwrap();
+        assert_eq!(v["action"], "run");
+        assert_eq!(v["role"], "primary");
+        assert_eq!(serde_json::from_value::<CommandAction>(v).unwrap(), run);
+
+        for action in [CommandAction::Stop, CommandAction::Destroy] {
+            let v = serde_json::to_value(&action).unwrap();
+            assert_eq!(serde_json::from_value::<CommandAction>(v).unwrap(), action);
+        }
+        assert_eq!(
+            serde_json::to_value(&CommandAction::Stop).unwrap()["action"],
+            "stop"
+        );
+    }
+
+    #[test]
+    fn agent_command_round_trips_with_nested_action() {
+        let cmd = AgentCommand {
+            cluster: "orders".into(),
+            instance: "orders-1".into(),
+            epoch: 3,
+            action: CommandAction::Run {
+                role: Role::Replica,
+                upstream: Some("orders-0".into()),
+                mode: ReplicationMode::Sync,
+            },
+        };
+        let v = serde_json::to_value(&cmd).unwrap();
+        // The action is nested under the "action" field; its own tag is "action" too.
+        assert_eq!(v["action"]["action"], "run");
+        assert_eq!(v["action"]["role"], "replica");
+        assert_eq!(v["action"]["upstream"], "orders-0");
+        assert_eq!(v["epoch"], 3);
+        assert_eq!(serde_json::from_value::<AgentCommand>(v).unwrap(), cmd);
     }
 
     #[test]

@@ -3,12 +3,12 @@
 //! A cluster is two controller-visible keys: `spec` (what the user asked for) and
 //! `topology` (controller-owned state; its `phase` field is the cluster's phase).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use common::{keys, ClusterPhase, ClusterSpec, InstanceStatus, Topology};
-use etcd_client::{
-    Client, Compare, CompareOp, GetOptions, KeyValue, Txn, TxnOp, TxnOpResponse,
-};
+use common::{AgentCommand, ClusterPhase, ClusterSpec, HostInfo, InstanceStatus, Topology, keys};
+use etcd_client::{Client, Compare, CompareOp, GetOptions, KeyValue, Txn, TxnOp, TxnOpResponse};
+
+use crate::plan::Plan;
 
 /// `writer_port` stays 0 (unassigned) until the proxy's port is decided.
 const WRITER_PORT_UNASSIGNED: u16 = 0;
@@ -80,14 +80,21 @@ fn initial_topology() -> Topology {
 
 /// Create a cluster only if no spec exists for it. One etcd transaction writes the spec and
 /// the initial topology, or, if the spec already exists, reads both back atomically.
-pub async fn create_cluster(client: &Client, spec: ClusterSpec) -> Result<CreateOutcome, StoreError> {
+pub async fn create_cluster(
+    client: &Client,
+    spec: ClusterSpec,
+) -> Result<CreateOutcome, StoreError> {
     let mut kv = client.kv_client();
     let spec_key = keys::spec(&spec.id);
     let topo_key = keys::topology(&spec.id);
     let topo = initial_topology();
 
     let txn = Txn::new()
-        .when([Compare::create_revision(spec_key.clone(), CompareOp::Equal, 0)])
+        .when([Compare::create_revision(
+            spec_key.clone(),
+            CompareOp::Equal,
+            0,
+        )])
         .and_then([
             TxnOp::put(spec_key.clone(), serde_json::to_vec(&spec)?, None),
             TxnOp::put(topo_key.clone(), serde_json::to_vec(&topo)?, None),
@@ -110,7 +117,10 @@ pub async fn create_cluster(client: &Client, spec: ClusterSpec) -> Result<Create
         }
     }
     let mut assembled = assemble(&kvs)?;
-    match assembled.remove(&spec.id).and_then(|p| p.spec.map(|s| (s, p.phase))) {
+    match assembled
+        .remove(&spec.id)
+        .and_then(|p| p.spec.map(|s| (s, p.phase)))
+    {
         Some((spec, phase)) => Ok(CreateOutcome::Existing(ClusterRecord { spec, phase })),
         // The txn failed, so a spec exists, but the read did not return it.
         None => Err(StoreError::Inconsistent(format!(
@@ -124,12 +134,18 @@ pub async fn create_cluster(client: &Client, spec: ClusterSpec) -> Result<Create
 pub async fn get_cluster(client: &Client, name: &str) -> Result<Option<ClusterRecord>, StoreError> {
     let mut kv = client.kv_client();
     let resp = kv
-        .get(keys::cluster_prefix(name), Some(GetOptions::new().with_prefix()))
+        .get(
+            keys::cluster_prefix(name),
+            Some(GetOptions::new().with_prefix()),
+        )
         .await?;
     let mut assembled = assemble(resp.kvs())?;
-    Ok(assembled
-        .remove(name)
-        .and_then(|p| p.spec.map(|spec| ClusterRecord { spec, phase: p.phase })))
+    Ok(assembled.remove(name).and_then(|p| {
+        p.spec.map(|spec| ClusterRecord {
+            spec,
+            phase: p.phase,
+        })
+    }))
 }
 
 /// List all clusters that have a spec. One range read over `CLUSTERS_PREFIX`.
@@ -140,7 +156,12 @@ pub async fn list_clusters(client: &Client) -> Result<Vec<ClusterRecord>, StoreE
         .await?;
     Ok(assemble(resp.kvs())?
         .into_values()
-        .filter_map(|p| p.spec.map(|spec| ClusterRecord { spec, phase: p.phase }))
+        .filter_map(|p| {
+            p.spec.map(|spec| ClusterRecord {
+                spec,
+                phase: p.phase,
+            })
+        })
         .collect())
 }
 
@@ -151,12 +172,102 @@ pub async fn list_instance_status(
 ) -> Result<Vec<InstanceStatus>, StoreError> {
     let mut kv = client.kv_client();
     let resp = kv
-        .get(keys::status_prefix(cluster), Some(GetOptions::new().with_prefix()))
+        .get(
+            keys::status_prefix(cluster),
+            Some(GetOptions::new().with_prefix()),
+        )
         .await?;
     resp.kvs()
         .iter()
         .map(|kv| serde_json::from_slice::<InstanceStatus>(kv.value()).map_err(StoreError::from))
         .collect()
+}
+
+/// Read a cluster's topology together with its `mod_revision`. The revision guards the
+/// topology write in the reconciler, so a concurrent change is detected.
+pub async fn get_topology(
+    client: &Client,
+    name: &str,
+) -> Result<Option<(Topology, i64)>, StoreError> {
+    let mut kv = client.kv_client();
+    let resp = kv.get(keys::topology(name), None).await?;
+    match resp.kvs().first() {
+        Some(item) => {
+            let topo = serde_json::from_slice::<Topology>(item.value())?;
+            Ok(Some((topo, item.mod_revision())))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Hosts whose agent has registered. A host is live while its key exists, because the key
+/// is leased to the agent. Statuses are not used for this.
+pub async fn list_live_hosts(client: &Client) -> Result<Vec<HostInfo>, StoreError> {
+    let mut kv = client.kv_client();
+    let resp = kv
+        .get(keys::HOSTS_PREFIX, Some(GetOptions::new().with_prefix()))
+        .await?;
+    resp.kvs()
+        .iter()
+        .map(|item| serde_json::from_slice::<HostInfo>(item.value()).map_err(StoreError::from))
+        .collect()
+}
+
+/// Every command stored under `commands/`, each with its key.
+pub async fn list_all_commands(client: &Client) -> Result<Vec<(String, AgentCommand)>, StoreError> {
+    let mut kv = client.kv_client();
+    let resp = kv
+        .get(keys::COMMANDS_PREFIX, Some(GetOptions::new().with_prefix()))
+        .await?;
+    resp.kvs()
+        .iter()
+        .map(|item| -> Result<(String, AgentCommand), StoreError> {
+            let key = item.key_str()?.to_string();
+            let cmd = serde_json::from_slice::<AgentCommand>(item.value())?;
+            Ok((key, cmd))
+        })
+        .collect()
+}
+
+/// Apply a plan in one transaction. The topology's `mod_revision` is compared first, so a
+/// plan made from an older topology cannot overwrite a newer one. Returns `false` when that
+/// comparison fails; the caller retries on the next tick.
+///
+/// Deletes use the exact keys from the plan, never a prefix. A key is never both put and
+/// deleted in the same transaction, because etcd rejects duplicate keys in one transaction.
+/// For a cluster being removed, the topology is deleted under the same guard that protects
+/// its writes: if the topology changed after we read it, the delete fails too.
+pub async fn apply_plan(
+    client: &Client,
+    cluster: &str,
+    topo_rev: i64,
+    plan: &Plan,
+) -> Result<bool, StoreError> {
+    let mut kv = client.kv_client();
+    let topo_key = keys::topology(cluster);
+    let deletes: BTreeSet<&str> = plan.delete_keys.iter().map(String::as_str).collect();
+
+    let mut ops = Vec::new();
+    if !deletes.contains(topo_key.as_str()) {
+        ops.push(TxnOp::put(
+            topo_key.clone(),
+            serde_json::to_vec(&plan.topology)?,
+            None,
+        ));
+    }
+    for (key, cmd) in &plan.commands {
+        if !deletes.contains(key.as_str()) {
+            ops.push(TxnOp::put(key.clone(), serde_json::to_vec(cmd)?, None));
+        }
+    }
+    for key in &deletes {
+        ops.push(TxnOp::delete(key.to_string(), None));
+    }
+
+    let txn = Txn::new()
+        .when([Compare::mod_revision(topo_key, CompareOp::Equal, topo_rev)])
+        .and_then(ops);
+    Ok(kv.txn(txn).await?.succeeded())
 }
 
 /// Soft delete: set `spec.deleting = true` and `topology.phase = Deleting`. The reconciler
@@ -169,7 +280,10 @@ pub async fn mark_deleting(client: &Client, name: &str) -> Result<DeleteOutcome,
     let topo_key = keys::topology(name);
 
     let resp = kv
-        .get(keys::cluster_prefix(name), Some(GetOptions::new().with_prefix()))
+        .get(
+            keys::cluster_prefix(name),
+            Some(GetOptions::new().with_prefix()),
+        )
         .await?;
     let mut spec_kv: Option<&KeyValue> = None;
     let mut topo_kv: Option<&KeyValue> = None;
@@ -234,7 +348,9 @@ fn assemble(kvs: &[KeyValue]) -> Result<BTreeMap<String, Partial>, StoreError> {
     let mut out: BTreeMap<String, Partial> = BTreeMap::new();
     for kv in kvs {
         let key = kv.key_str()?;
-        let Some(id) = keys::cluster_of(key) else { continue };
+        let Some(id) = keys::cluster_of(key) else {
+            continue;
+        };
         let id = id.to_string();
         if key == keys::spec(&id) {
             out.entry(id).or_default().spec = Some(serde_json::from_slice(kv.value())?);
