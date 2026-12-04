@@ -1,5 +1,6 @@
 mod api;
 mod config;
+mod detect;
 mod etcd;
 mod plan;
 mod reconciler;
