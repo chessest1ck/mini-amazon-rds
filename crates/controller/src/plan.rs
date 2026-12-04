@@ -65,11 +65,9 @@ pub fn plan(
                     .map(|(k, _)| k.clone()),
             );
         } else {
-            for m in next
-                .members
-                .iter()
-                .filter(|m| live_hosts.contains(m.host.as_str()))
-            {
+            // Every member gets Stop, including one on a dead host. That replaces its stored
+            // Run, so a host that comes back during teardown does not start the instance again.
+            for m in &next.members {
                 planned.push(command(cluster, m, next.epoch, CommandAction::Stop));
             }
         }
@@ -467,8 +465,8 @@ mod tests {
 
     #[test]
     fn deleting_with_a_dead_member_does_not_loop() {
-        // orders-2 sits on h3, which is dead. Its Run command stays stored and is never
-        // planned again. The second pass must report no change.
+        // orders-2 sits on h3, which is dead. It gets Stop like the others, replacing its
+        // stored Run. The second pass must report no change.
         let first = placed();
         let live = [host("h1"), host("h2")];
         let statuses = vec![
@@ -484,10 +482,12 @@ mod tests {
             &first.commands,
         );
         assert!(pass1.changed);
-        assert_eq!(pass1.commands.len(), 2, "Stop for the two live members");
+        assert_eq!(pass1.commands.len(), 3, "Stop for every member");
+        for (_, c) in &pass1.commands {
+            assert_eq!(c.action, CommandAction::Stop);
+        }
 
-        // Apply pass 1: planned commands replace stored ones at their keys, and the
-        // dead member keeps its stored Run.
+        // Apply pass 1: planned commands replace stored ones at their keys.
         let mut stored = first.commands.clone();
         for (key, cmd) in &pass1.commands {
             if let Some(slot) = stored.iter_mut().find(|(k, _)| k == key) {
