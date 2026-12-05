@@ -26,7 +26,12 @@ async fn probe_primary_reports_not_in_recovery_and_lsn_grows() {
         .unwrap();
 
     let after = pg::probe(&c).await.unwrap();
-    assert!(after.lsn > before.lsn, "LSN must grow after a write: {} -> {}", before.lsn, after.lsn);
+    assert!(
+        after.lsn > before.lsn,
+        "LSN must grow after a write: {} -> {}",
+        before.lsn,
+        after.lsn
+    );
 }
 
 #[tokio::test]
@@ -37,14 +42,25 @@ async fn fence_makes_writes_fail() {
 
     // A brand-new connection must not be able to write.
     let c = pg::connect(ADDR).await.unwrap();
-    let err = c.batch_execute("CREATE TABLE it_fenced (v int)").await.unwrap_err();
-    assert_eq!(err.code(), Some(&SqlState::READ_ONLY_SQL_TRANSACTION), "{err}");
+    let err = c
+        .batch_execute("CREATE TABLE it_fenced (v int)")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.code(),
+        Some(&SqlState::READ_ONLY_SQL_TRANSACTION),
+        "{err}"
+    );
 
     // Undo the fence so the other tests can write again.
     // Three separate calls: several statements sent in one go run as one
     // transaction, and ALTER SYSTEM is not allowed inside a transaction.
-    c.batch_execute("SET default_transaction_read_only = off").await.unwrap();
-    c.batch_execute("ALTER SYSTEM RESET default_transaction_read_only").await.unwrap();
+    c.batch_execute("SET default_transaction_read_only = off")
+        .await
+        .unwrap();
+    c.batch_execute("ALTER SYSTEM RESET default_transaction_read_only")
+        .await
+        .unwrap();
     c.batch_execute("SELECT pg_reload_conf()").await.unwrap();
 }
 
@@ -72,7 +88,10 @@ async fn drop_slot_is_idempotent() {
     pg::drop_slot(&c, &"x-1".to_string()).await.unwrap(); // second time: nothing to drop, still Ok
 
     let left: i64 = c
-        .query_one("SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'slot_x_1'", &[])
+        .query_one(
+            "SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'slot_x_1'",
+            &[],
+        )
         .await
         .unwrap()
         .get(0);

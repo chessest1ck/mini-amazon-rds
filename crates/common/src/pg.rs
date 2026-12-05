@@ -29,13 +29,17 @@ pub async fn connect(addr: &str) -> Result<Client> {
     let (host, port) = addr
         .split_once(':')
         .with_context(|| format!("address must be host:port, got {addr}"))?;
-    let conn_str =
-        format!("host={host} port={port} user=postgres password=postgres dbname=postgres connect_timeout=1");
+    let conn_str = format!(
+        "host={host} port={port} user=postgres password=postgres dbname=postgres connect_timeout=1"
+    );
 
-    let (client, connection) = tokio::time::timeout(Duration::from_secs(1), tokio_postgres::connect(&conn_str, NoTls))
-        .await
-        .with_context(|| format!("connect to {addr} timed out"))?
-        .with_context(|| format!("connect to {addr} failed"))?;
+    let (client, connection) = tokio::time::timeout(
+        Duration::from_secs(1),
+        tokio_postgres::connect(&conn_str, NoTls),
+    )
+    .await
+    .with_context(|| format!("connect to {addr} timed out"))?
+    .with_context(|| format!("connect to {addr} failed"))?;
 
     // The connection object does the actual network work. It must run in the
     // background for as long as we use `client`.
@@ -67,7 +71,10 @@ pub async fn probe(c: &Client) -> Result<PgProbe> {
 
     // 2b. How much of it is applied? (a replica can receive faster than it replays)
     let replay_lsn = if in_recovery {
-        let t: Option<String> = c.query_one("SELECT pg_last_wal_replay_lsn()::text", &[]).await?.get(0);
+        let t: Option<String> = c
+            .query_one("SELECT pg_last_wal_replay_lsn()::text", &[])
+            .await?
+            .get(0);
         match t {
             Some(t) => parse_lsn(&t).with_context(|| format!("cannot parse LSN {t:?}"))?,
             None => 0,
@@ -84,7 +91,10 @@ pub async fn probe(c: &Client) -> Result<PgProbe> {
 
     // 4. Who am I copying from? (no row = not streaming right now)
     let upstream = if in_recovery {
-        match c.query_opt("SELECT sender_host FROM pg_stat_wal_receiver", &[]).await? {
+        match c
+            .query_opt("SELECT sender_host FROM pg_stat_wal_receiver", &[])
+            .await?
+        {
             Some(row) => row.get::<_, Option<String>>(0),
             None => None,
         }
@@ -92,7 +102,13 @@ pub async fn probe(c: &Client) -> Result<PgProbe> {
         None
     };
 
-    Ok(PgProbe { in_recovery, lsn, replay_lsn, timeline: timeline as u32, upstream })
+    Ok(PgProbe {
+        in_recovery,
+        lsn,
+        replay_lsn,
+        timeline: timeline as u32,
+        upstream,
+    })
 }
 
 /// Turn a replica into a primary (`pg_promote`), waiting up to 30 s.
@@ -102,7 +118,10 @@ pub async fn promote(c: &Client) -> Result<()> {
     if !in_recovery {
         return Ok(());
     }
-    let done: bool = c.query_one("SELECT pg_promote(true, 30)", &[]).await?.get(0);
+    let done: bool = c
+        .query_one("SELECT pg_promote(true, 30)", &[])
+        .await?
+        .get(0);
     if !done {
         bail!("pg_promote did not finish within 30 s");
     }
