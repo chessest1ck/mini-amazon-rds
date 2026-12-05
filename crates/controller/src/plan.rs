@@ -394,7 +394,14 @@ mod tests {
         let mut old = first.topology.clone();
         old.writer_port = 0;
         let live = [host("h1"), host("h2"), host("h3")];
-        let p = super::plan(&spec(2, false), &old, &[], &live, &first.commands, Some(6507));
+        let p = super::plan(
+            &spec(2, false),
+            &old,
+            &[],
+            &live,
+            &first.commands,
+            Some(6507),
+        );
         assert_eq!(p.topology.writer_port, 6507);
         assert_eq!(p.topology.members, old.members);
         assert_eq!(p.primary_put.as_deref(), Some("orders-0"));

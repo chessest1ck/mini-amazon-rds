@@ -22,7 +22,11 @@ const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Keep the host key alive forever. Publishes the current lease id on `lease_tx`
 /// (None while we don't hold one) so the status loop can use the same lease.
-pub async fn run_lease_loop(mut client: Client, host: HostInfo, lease_tx: watch::Sender<Option<i64>>) {
+pub async fn run_lease_loop(
+    mut client: Client,
+    host: HostInfo,
+    lease_tx: watch::Sender<Option<i64>>,
+) {
     loop {
         if let Err(e) = hold_lease(&mut client, &host, &lease_tx).await {
             warn!(host = %host.host, error = %e, "lost the host lease, getting a new one");
@@ -33,14 +37,22 @@ pub async fn run_lease_loop(mut client: Client, host: HostInfo, lease_tx: watch:
 }
 
 /// Get a lease, put the host key with it, then renew it until something fails.
-async fn hold_lease(client: &mut Client, host: &HostInfo, lease_tx: &watch::Sender<Option<i64>>) -> Result<()> {
+async fn hold_lease(
+    client: &mut Client,
+    host: &HostInfo,
+    lease_tx: &watch::Sender<Option<i64>>,
+) -> Result<()> {
     // 1. Feed the parking meter: a lease that lives 5 s unless renewed.
     let lease = client.lease_grant(LEASE_TTL_SECS, None).await?.id();
 
     // 2. Put "I'm alive" with that lease. The key dies with the lease.
     let value = serde_json::to_vec(host)?;
     client
-        .put(keys::host(&host.host), value, Some(PutOptions::new().with_lease(lease)))
+        .put(
+            keys::host(&host.host),
+            value,
+            Some(PutOptions::new().with_lease(lease)),
+        )
         .await?;
     lease_tx.send_replace(Some(lease));
     info!(host = %host.host, lease, "registered host");

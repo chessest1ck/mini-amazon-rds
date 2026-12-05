@@ -67,13 +67,18 @@ pub fn plan_command(host: &HostId, cmd: &AgentCommand) -> Result<Step> {
 /// doesn't stop the others.
 pub async fn list_commands(client: &mut Client, host: &HostId) -> Result<Vec<AgentCommand>> {
     let resp = client
-        .get(keys::commands_prefix(host), Some(GetOptions::new().with_prefix()))
+        .get(
+            keys::commands_prefix(host),
+            Some(GetOptions::new().with_prefix()),
+        )
         .await?;
     let mut commands = Vec::new();
     for kv in resp.kvs() {
         match serde_json::from_slice::<AgentCommand>(kv.value()) {
             Ok(cmd) => commands.push(cmd),
-            Err(e) => warn!(key = %String::from_utf8_lossy(kv.key()), error = %e, "skipping unreadable command"),
+            Err(e) => {
+                warn!(key = %String::from_utf8_lossy(kv.key()), error = %e, "skipping unreadable command")
+            }
         }
     }
     Ok(commands)
@@ -81,7 +86,12 @@ pub async fn list_commands(client: &mut Client, host: &HostId) -> Result<Vec<Age
 
 /// Do one step for one command. Safe to repeat: running a running container,
 /// stopping a stopped one, or destroying a missing one changes nothing.
-pub async fn apply_step(rt: &Runtime, cmd: &AgentCommand, step: &Step, epoch_seen: &EpochSeen) -> Result<()> {
+pub async fn apply_step(
+    rt: &Runtime,
+    cmd: &AgentCommand,
+    step: &Step,
+    epoch_seen: &EpochSeen,
+) -> Result<()> {
     match step {
         Step::Run(spec) => {
             rt.ensure_running(spec).await?;
@@ -111,12 +121,20 @@ pub const RESYNC_EVERY: Duration = Duration::from_secs(2);
 
 /// Follow the controller's commands forever: apply them all, then wait until a
 /// command changes (etcd watch) or 2 s pass, and apply them all again.
-pub async fn run_command_loop(mut client: Client, rt: Runtime, host: HostId, epoch_seen: EpochSeen) {
+pub async fn run_command_loop(
+    mut client: Client,
+    rt: Runtime,
+    host: HostId,
+    epoch_seen: EpochSeen,
+) {
     let mut tick = tokio::time::interval(RESYNC_EVERY);
     loop {
         // Ask etcd to tell us whenever something under our commands folder changes.
         let watch = client
-            .watch(keys::commands_prefix(&host), Some(WatchOptions::new().with_prefix()))
+            .watch(
+                keys::commands_prefix(&host),
+                Some(WatchOptions::new().with_prefix()),
+            )
             .await;
         let mut changes = match watch {
             Ok(stream) => stream,
@@ -169,27 +187,44 @@ mod tests {
     use common::ReplicationMode;
 
     fn cmd(action: CommandAction) -> AgentCommand {
-        AgentCommand { cluster: "orders".into(), instance: "orders-1".into(), epoch: 1, action }
+        AgentCommand {
+            cluster: "orders".into(),
+            instance: "orders-1".into(),
+            epoch: 1,
+            action,
+        }
     }
 
     fn run(role: Role, upstream: Option<&str>) -> CommandAction {
-        CommandAction::Run { role, upstream: upstream.map(String::from), mode: ReplicationMode::Async }
+        CommandAction::Run {
+            role,
+            upstream: upstream.map(String::from),
+            mode: ReplicationMode::Async,
+        }
     }
 
     #[test]
     fn replica_run_sets_upstream() {
-        let step = plan_command(&"host2".into(), &cmd(run(Role::Replica, Some("orders-0")))).unwrap();
-        let Step::Run(spec) = step else { panic!("expected Run, got {step:?}") };
+        let step =
+            plan_command(&"host2".into(), &cmd(run(Role::Replica, Some("orders-0")))).unwrap();
+        let Step::Run(spec) = step else {
+            panic!("expected Run, got {step:?}")
+        };
         assert_eq!(spec.role_env, "replica");
         assert_eq!(spec.host, "host2");
         assert_eq!(spec.cluster, "orders");
-        assert_eq!(spec.env, vec![("MINIRDS_UPSTREAM".to_string(), "orders-0".to_string())]);
+        assert_eq!(
+            spec.env,
+            vec![("MINIRDS_UPSTREAM".to_string(), "orders-0".to_string())]
+        );
     }
 
     #[test]
     fn primary_run_has_no_upstream() {
         let step = plan_command(&"host1".into(), &cmd(run(Role::Primary, None))).unwrap();
-        let Step::Run(spec) = step else { panic!("expected Run, got {step:?}") };
+        let Step::Run(spec) = step else {
+            panic!("expected Run, got {step:?}")
+        };
         assert_eq!(spec.role_env, "primary");
         assert!(spec.env.is_empty());
     }
@@ -207,7 +242,13 @@ mod tests {
 
     #[test]
     fn stop_and_destroy() {
-        assert_eq!(plan_command(&"h".into(), &cmd(CommandAction::Stop)).unwrap(), Step::Stop);
-        assert_eq!(plan_command(&"h".into(), &cmd(CommandAction::Destroy)).unwrap(), Step::Destroy);
+        assert_eq!(
+            plan_command(&"h".into(), &cmd(CommandAction::Stop)).unwrap(),
+            Step::Stop
+        );
+        assert_eq!(
+            plan_command(&"h".into(), &cmd(CommandAction::Destroy)).unwrap(),
+            Step::Destroy
+        );
     }
 }

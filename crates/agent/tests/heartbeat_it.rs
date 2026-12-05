@@ -26,8 +26,14 @@ async fn key_exists(c: &mut Client, key: &str) -> bool {
 #[ignore]
 async fn host_key_disappears_after_agent_stops() {
     // A unique host name, so reruns don't see an old key.
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    let host = HostInfo { host: format!("it-host-{nanos}"), agent_url: "http://it:7000".into() };
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let host = HostInfo {
+        host: format!("it-host-{nanos}"),
+        agent_url: "http://it:7000".into(),
+    };
     let key = keys::host(&host.host);
     let mut c = etcd().await;
 
@@ -40,11 +46,17 @@ async fn host_key_disappears_after_agent_stops() {
         .await
         .expect("no lease within 2 s")
         .unwrap();
-    assert!(key_exists(&mut c, &key).await, "host key should exist while the agent runs");
+    assert!(
+        key_exists(&mut c, &key).await,
+        "host key should exist while the agent runs"
+    );
 
     // Still there after 7 s: the renewals keep it alive past the 5 s TTL.
     tokio::time::sleep(Duration::from_secs(7)).await;
-    assert!(key_exists(&mut c, &key).await, "renewals should keep the key alive");
+    assert!(
+        key_exists(&mut c, &key).await,
+        "renewals should keep the key alive"
+    );
 
     // "Kill" the agent. Nobody renews, so etcd deletes the key within ~5 s.
     task.abort();

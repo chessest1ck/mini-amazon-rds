@@ -60,8 +60,22 @@ pub struct ClusterView {
 
 impl From<ClusterRecord> for ClusterView {
     fn from(r: ClusterRecord) -> Self {
-        let ClusterSpec { id, replicas, mode, restore, deleting } = r.spec;
-        Self { name: id, replicas, mode, restore, deleting, phase: r.phase, writer_port: r.writer_port }
+        let ClusterSpec {
+            id,
+            replicas,
+            mode,
+            restore,
+            deleting,
+        } = r.spec;
+        Self {
+            name: id,
+            replicas,
+            mode,
+            restore,
+            deleting,
+            phase: r.phase,
+            writer_port: r.writer_port,
+        }
     }
 }
 
@@ -79,7 +93,10 @@ impl IntoResponse for ApiError {
             ApiError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
             ApiError::NotFound => (StatusCode::NOT_FOUND, "cluster not found".to_string()),
             ApiError::Conflict(m) => (StatusCode::CONFLICT, m),
-            ApiError::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "internal error".to_string()),
+            ApiError::Internal => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal error".to_string(),
+            ),
         };
         (status, Json(json!({ "error": msg }))).into_response()
     }

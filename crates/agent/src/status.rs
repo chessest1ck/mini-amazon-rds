@@ -31,8 +31,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Turn "is the container running?" + "what did Postgres answer?" into a role.
 pub fn role_from_probe(running: bool, probe: Option<&PgProbe>) -> Role {
     match (running, probe) {
-        (false, _) => Role::Stopped,           // container is stopped
-        (true, None) => Role::Unknown,          // running, but Postgres didn't answer
+        (false, _) => Role::Stopped,   // container is stopped
+        (true, None) => Role::Unknown, // running, but Postgres didn't answer
         (true, Some(p)) if p.in_recovery => Role::Replica,
         (true, Some(_)) => Role::Primary,
     }
@@ -41,7 +41,11 @@ pub fn role_from_probe(running: bool, probe: Option<&PgProbe>) -> Role {
 /// A primary we made read-only is reported as `Fenced`, so the controller and
 /// anyone reading etcd can see it is no longer a usable primary.
 pub fn apply_fenced(role: Role, is_fenced: bool) -> Role {
-    if role == Role::Primary && is_fenced { Role::Fenced } else { role }
+    if role == Role::Primary && is_fenced {
+        Role::Fenced
+    } else {
+        role
+    }
 }
 
 /// "orders-1" -> "orders", "orders-eu-2" -> "orders-eu". Instance ids are
@@ -72,7 +76,11 @@ pub fn build_status(
     now: DateTime<Utc>,
 ) -> InstanceStatus {
     if let Some(p) = probe {
-        *last = LastSeen { receive_lsn: p.lsn, replay_lsn: p.replay_lsn, timeline: p.timeline };
+        *last = LastSeen {
+            receive_lsn: p.lsn,
+            replay_lsn: p.replay_lsn,
+            timeline: p.timeline,
+        };
     }
     InstanceStatus {
         instance: instance.clone(),
@@ -92,12 +100,20 @@ pub fn build_status(
 /// cluster's primary, remember that epoch. Without this, a restarted agent
 /// would think its legitimate primary has epoch 0, and fencing (Task 8) would
 /// stop it.
-pub async fn seed_epoch_seen(client: &mut Client, rt: &Runtime, host: &HostId) -> Result<HashMap<InstanceId, u64>> {
+pub async fn seed_epoch_seen(
+    client: &mut Client,
+    rt: &Runtime,
+    host: &HostId,
+) -> Result<HashMap<InstanceId, u64>> {
     let mut seen = HashMap::new();
     for (instance, _running) in rt.list_local(host).await? {
-        let Some(cluster) = cluster_of_instance(&instance) else { continue };
+        let Some(cluster) = cluster_of_instance(&instance) else {
+            continue;
+        };
         let resp = client.get(keys::topology(cluster), None).await?;
-        let Some(kv) = resp.kvs().first() else { continue }; // no topology: cluster unknown/deleted
+        let Some(kv) = resp.kvs().first() else {
+            continue;
+        }; // no topology: cluster unknown/deleted
         let topo: Topology = serde_json::from_slice(kv.value())?;
         if topo.primary.as_deref() == Some(instance.as_str()) {
             seen.insert(instance, topo.epoch);
@@ -107,12 +123,19 @@ pub async fn seed_epoch_seen(client: &mut Client, rt: &Runtime, host: &HostId) -
 }
 
 /// Report every second, forever. A failed round is logged and retried next second.
-pub async fn run_status_loop(mut client: Client, rt: Runtime, host: HostId, epoch_seen: EpochSeen, fenced: Fenced) {
+pub async fn run_status_loop(
+    mut client: Client,
+    rt: Runtime,
+    host: HostId,
+    epoch_seen: EpochSeen,
+    fenced: Fenced,
+) {
     let mut last: HashMap<InstanceId, LastSeen> = HashMap::new();
     let mut tick = tokio::time::interval(REPORT_EVERY);
     loop {
         tick.tick().await;
-        if let Err(e) = report_once(&mut client, &rt, &host, &epoch_seen, &fenced, &mut last).await {
+        if let Err(e) = report_once(&mut client, &rt, &host, &epoch_seen, &fenced, &mut last).await
+        {
             warn!(%host, error = %e, "status report failed");
         }
     }
@@ -132,8 +155,17 @@ async fn report_once(
             warn!(%instance, "container name is not {{cluster}}-{{ordinal}}, skipping");
             continue;
         };
-        let probe = if running { probe_instance(&instance).await } else { None };
-        let seen = epoch_seen.lock().unwrap().get(&instance).copied().unwrap_or(0);
+        let probe = if running {
+            probe_instance(&instance).await
+        } else {
+            None
+        };
+        let seen = epoch_seen
+            .lock()
+            .unwrap()
+            .get(&instance)
+            .copied()
+            .unwrap_or(0);
         let mut status = build_status(
             &instance,
             host,
@@ -145,7 +177,11 @@ async fn report_once(
         );
         status.role = apply_fenced(status.role, fenced.lock().unwrap().contains(&instance));
         client
-            .put(keys::status(cluster, &instance), serde_json::to_vec(&status)?, None)
+            .put(
+                keys::status(cluster, &instance),
+                serde_json::to_vec(&status)?,
+                None,
+            )
             .await?;
     }
     Ok(())
@@ -181,8 +217,14 @@ mod tests {
     fn role_mapping() {
         assert_eq!(role_from_probe(false, None), Role::Stopped);
         assert_eq!(role_from_probe(true, None), Role::Unknown);
-        assert_eq!(role_from_probe(true, Some(&probe(false, 1, 1))), Role::Primary);
-        assert_eq!(role_from_probe(true, Some(&probe(true, 1, 1))), Role::Replica);
+        assert_eq!(
+            role_from_probe(true, Some(&probe(false, 1, 1))),
+            Role::Primary
+        );
+        assert_eq!(
+            role_from_probe(true, Some(&probe(true, 1, 1))),
+            Role::Replica
+        );
     }
 
     #[test]
@@ -204,8 +246,13 @@ mod tests {
     fn replica_status_from_probe() {
         let mut last = LastSeen::default();
         let s = build_status(
-            &"orders-1".into(), &"host2".into(), true,
-            Some(&probe(true, 200, 150)), &mut last, 0, Utc::now(),
+            &"orders-1".into(),
+            &"host2".into(),
+            true,
+            Some(&probe(true, 200, 150)),
+            &mut last,
+            0,
+            Utc::now(),
         );
         assert_eq!(s.role, Role::Replica);
         assert!(s.db_reachable);
@@ -216,10 +263,26 @@ mod tests {
     #[test]
     fn unreachable_db_keeps_last_known_lsn() {
         let mut last = LastSeen::default();
-        build_status(&"orders-1".into(), &"host2".into(), true, Some(&probe(true, 200, 150)), &mut last, 3, Utc::now());
+        build_status(
+            &"orders-1".into(),
+            &"host2".into(),
+            true,
+            Some(&probe(true, 200, 150)),
+            &mut last,
+            3,
+            Utc::now(),
+        );
 
         // Next second Postgres doesn't answer.
-        let s = build_status(&"orders-1".into(), &"host2".into(), true, None, &mut last, 3, Utc::now());
+        let s = build_status(
+            &"orders-1".into(),
+            &"host2".into(),
+            true,
+            None,
+            &mut last,
+            3,
+            Utc::now(),
+        );
         assert_eq!(s.role, Role::Unknown);
         assert!(!s.db_reachable);
         assert_eq!(s.receive_lsn, 200, "failover still needs the last LSN");

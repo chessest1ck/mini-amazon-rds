@@ -50,7 +50,8 @@ pub struct Runtime {
 impl Runtime {
     /// Talk to the Docker on this machine (the /var/run/docker.sock socket).
     pub fn connect_local() -> Result<Runtime> {
-        let docker = Docker::connect_with_local_defaults().context("cannot reach Docker. Is it running?")?;
+        let docker =
+            Docker::connect_with_local_defaults().context("cannot reach Docker. Is it running?")?;
         Ok(Runtime { docker })
     }
 
@@ -75,7 +76,11 @@ impl Runtime {
 
     /// `docker stop`. No error if it is already stopped or doesn't exist.
     pub async fn stop(&self, i: &InstanceId) -> Result<()> {
-        match self.docker.stop_container(i, Some(StopContainerOptions { t: 10 })).await {
+        match self
+            .docker
+            .stop_container(i, Some(StopContainerOptions { t: 10 }))
+            .await
+        {
             Ok(()) => Ok(()),
             Err(e) if is_status(&e, 304) || is_status(&e, 404) => Ok(()),
             Err(e) => Err(e).with_context(|| format!("stop {i}")),
@@ -85,7 +90,10 @@ impl Runtime {
     /// `docker rm -f`, and with `with_volume` also delete its disk.
     /// No error if either is already gone.
     pub async fn remove(&self, i: &InstanceId, with_volume: bool) -> Result<()> {
-        let opts = RemoveContainerOptions { force: true, ..Default::default() };
+        let opts = RemoveContainerOptions {
+            force: true,
+            ..Default::default()
+        };
         match self.docker.remove_container(i, Some(opts)).await {
             Ok(()) => {}
             Err(e) if is_status(&e, 404) => {}
@@ -108,7 +116,11 @@ impl Runtime {
     /// The Postgres containers labelled with this host, and whether each is running.
     pub async fn list_local(&self, host: &HostId) -> Result<Vec<(InstanceId, bool)>> {
         let filters = HashMap::from([("label".to_string(), vec![format!("minirds.host={host}")])]);
-        let opts = ListContainersOptions { all: true, filters, ..Default::default() };
+        let opts = ListContainersOptions {
+            all: true,
+            filters,
+            ..Default::default()
+        };
         let containers = self.docker.list_containers(Some(opts)).await?;
         Ok(containers
             .into_iter()
@@ -138,20 +150,31 @@ impl Runtime {
             .with_context(|| format!("exec in {i}"))?;
 
         let mut stdout = String::new();
-        if let StartExecResults::Attached { mut output, .. } = self.docker.start_exec(&created.id, None).await? {
+        if let StartExecResults::Attached { mut output, .. } =
+            self.docker.start_exec(&created.id, None).await?
+        {
             while let Some(chunk) = output.next().await {
                 if let LogOutput::StdOut { message } = chunk? {
                     stdout.push_str(&String::from_utf8_lossy(&message));
                 }
             }
         }
-        let exit = self.docker.inspect_exec(&created.id).await?.exit_code.unwrap_or(-1);
+        let exit = self
+            .docker
+            .inspect_exec(&created.id)
+            .await?
+            .exit_code
+            .unwrap_or(-1);
         Ok((exit, stdout))
     }
 
     /// Some(running?) if the container exists, None if it doesn't.
     async fn state(&self, i: &str) -> Result<Option<bool>> {
-        match self.docker.inspect_container(i, None::<InspectContainerOptions>).await {
+        match self
+            .docker
+            .inspect_container(i, None::<InspectContainerOptions>)
+            .await
+        {
             Ok(info) => Ok(Some(info.state.and_then(|s| s.running).unwrap_or(false))),
             Err(e) if is_status(&e, 404) => Ok(None),
             Err(e) => Err(e).with_context(|| format!("inspect {i}")),
@@ -193,7 +216,10 @@ impl Runtime {
             ..Default::default()
         };
 
-        let opts = CreateContainerOptions { name: s.instance.clone(), platform: None };
+        let opts = CreateContainerOptions {
+            name: s.instance.clone(),
+            platform: None,
+        };
         match self.docker.create_container(Some(opts), config).await {
             Ok(_) => Ok(()),
             Err(e) if is_status(&e, 409) => Ok(()), // 409 = someone just created it

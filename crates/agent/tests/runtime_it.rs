@@ -21,7 +21,9 @@ fn spec(instance: &str, host: &str) -> InstanceSpec {
 /// Is `instance` on `host`, and is it running? None = not there.
 async fn running(rt: &Runtime, host: &str, instance: &str) -> Option<bool> {
     let list = rt.list_local(&host.to_string()).await.unwrap();
-    list.into_iter().find(|(i, _)| i == instance).map(|(_, r)| r)
+    list.into_iter()
+        .find(|(i, _)| i == instance)
+        .map(|(_, r)| r)
 }
 
 #[tokio::test]
@@ -35,7 +37,11 @@ async fn ensure_running_is_idempotent() {
     rt.ensure_running(&s).await.unwrap(); // second call: nothing changes
 
     let list = rt.list_local(&s.host).await.unwrap();
-    assert_eq!(list, vec![(s.instance.clone(), true)], "exactly one container, running");
+    assert_eq!(
+        list,
+        vec![(s.instance.clone(), true)],
+        "exactly one container, running"
+    );
 
     rt.remove(&s.instance, true).await.unwrap();
 }
@@ -62,8 +68,12 @@ async fn stop_then_ensure_restarts() {
 #[ignore]
 async fn remove_absent_is_ok() {
     let rt = Runtime::connect_local().unwrap();
-    rt.remove(&"rttest-never-existed".to_string(), true).await.unwrap();
-    rt.remove(&"rttest-never-existed".to_string(), true).await.unwrap();
+    rt.remove(&"rttest-never-existed".to_string(), true)
+        .await
+        .unwrap();
+    rt.remove(&"rttest-never-existed".to_string(), true)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -78,7 +88,11 @@ async fn list_local_filters_by_host_label() {
     }
 
     assert_eq!(running(&rt, "rt-host-a", "rttest-a").await, Some(true));
-    assert_eq!(running(&rt, "rt-host-a", "rttest-b").await, None, "host a must not see host b's container");
+    assert_eq!(
+        running(&rt, "rt-host-a", "rttest-b").await,
+        None,
+        "host a must not see host b's container"
+    );
 
     for s in [&a, &b] {
         rt.remove(&s.instance, true).await.unwrap();

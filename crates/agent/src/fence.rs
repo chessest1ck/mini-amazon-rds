@@ -44,7 +44,13 @@ pub fn must_fence(local: &InstanceId, local_role: Role, epoch_seen: u64, topo: &
 }
 
 /// Check every second, forever. A failed round is logged and retried next second.
-pub async fn run_fence_loop(mut client: Client, rt: Runtime, host: HostId, epoch_seen: EpochSeen, fenced: Fenced) {
+pub async fn run_fence_loop(
+    mut client: Client,
+    rt: Runtime,
+    host: HostId,
+    epoch_seen: EpochSeen,
+    fenced: Fenced,
+) {
     let mut tick = tokio::time::interval(CHECK_EVERY);
     loop {
         tick.tick().await;
@@ -55,10 +61,19 @@ pub async fn run_fence_loop(mut client: Client, rt: Runtime, host: HostId, epoch
 }
 
 /// One round: look at every running local instance and fence the stale primaries.
-async fn fence_once(client: &mut Client, rt: &Runtime, host: &HostId, epoch_seen: &EpochSeen, fenced: &Fenced) -> Result<()> {
+async fn fence_once(
+    client: &mut Client,
+    rt: &Runtime,
+    host: &HostId,
+    epoch_seen: &EpochSeen,
+    fenced: &Fenced,
+) -> Result<()> {
     let local = rt.list_local(host).await?;
     // Forget instances that no longer exist here (destroyed).
-    fenced.lock().unwrap().retain(|i| local.iter().any(|(l, _)| l == i));
+    fenced
+        .lock()
+        .unwrap()
+        .retain(|i| local.iter().any(|(l, _)| l == i));
 
     for (instance, running) in local {
         if !running || fenced.lock().unwrap().contains(&instance) {
@@ -73,17 +88,33 @@ async fn fence_once(client: &mut Client, rt: &Runtime, host: &HostId, epoch_seen
 }
 
 /// Read this instance's topology, ask Postgres what it is, and fence it if needed.
-async fn check_instance(client: &mut Client, instance: &InstanceId, epoch_seen: &EpochSeen, fenced: &Fenced) -> Result<()> {
-    let Some(cluster) = cluster_of_instance(instance) else { return Ok(()) };
+async fn check_instance(
+    client: &mut Client,
+    instance: &InstanceId,
+    epoch_seen: &EpochSeen,
+    fenced: &Fenced,
+) -> Result<()> {
+    let Some(cluster) = cluster_of_instance(instance) else {
+        return Ok(());
+    };
     let resp = client.get(keys::topology(cluster), None).await?;
     // No topology: the cluster was deleted. Stopping it is the controller's job, not ours.
-    let Some(kv) = resp.kvs().first() else { return Ok(()) };
+    let Some(kv) = resp.kvs().first() else {
+        return Ok(());
+    };
     let topo: Topology = serde_json::from_slice(kv.value())?;
 
     // Ask Postgres itself: a stale primary is one that is NOT in recovery.
-    let Some(probe) = probe_instance(instance).await else { return Ok(()) };
+    let Some(probe) = probe_instance(instance).await else {
+        return Ok(());
+    };
     let role = role_from_probe(true, Some(&probe));
-    let seen = epoch_seen.lock().unwrap().get(instance).copied().unwrap_or(0);
+    let seen = epoch_seen
+        .lock()
+        .unwrap()
+        .get(instance)
+        .copied()
+        .unwrap_or(0);
 
     if must_fence(instance, role, seen, &topo) {
         warn!(%instance, epoch_seen = seen, topo_epoch = topo.epoch, primary = ?topo.primary, "stale primary, fencing");
@@ -118,14 +149,24 @@ mod tests {
 
     #[test]
     fn fences_when_not_recorded_primary() {
-        assert!(must_fence(&me(), Role::Primary, 1, &topo(Some("orders-1"), 2)));
+        assert!(must_fence(
+            &me(),
+            Role::Primary,
+            1,
+            &topo(Some("orders-1"), 2)
+        ));
     }
 
     #[test]
     fn fences_other_primary_even_with_same_epoch() {
         // We may have been told about epoch 2 (e.g. "become a replica") but are
         // still running as a primary: someone else is in charge, so fence.
-        assert!(must_fence(&me(), Role::Primary, 2, &topo(Some("orders-1"), 2)));
+        assert!(must_fence(
+            &me(),
+            Role::Primary,
+            2,
+            &topo(Some("orders-1"), 2)
+        ));
     }
 
     #[test]
@@ -140,12 +181,22 @@ mod tests {
 
     #[test]
     fn no_fence_for_recorded_primary() {
-        assert!(!must_fence(&me(), Role::Primary, 1, &topo(Some("orders-0"), 1)));
+        assert!(!must_fence(
+            &me(),
+            Role::Primary,
+            1,
+            &topo(Some("orders-0"), 1)
+        ));
     }
 
     #[test]
     fn no_fence_for_replica() {
-        assert!(!must_fence(&me(), Role::Replica, 0, &topo(Some("orders-1"), 2)));
+        assert!(!must_fence(
+            &me(),
+            Role::Replica,
+            0,
+            &topo(Some("orders-1"), 2)
+        ));
         assert!(!must_fence(&me(), Role::Unknown, 0, &topo(None, 2)));
     }
 }

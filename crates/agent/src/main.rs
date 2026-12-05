@@ -24,12 +24,15 @@ use tracing_subscriber::EnvFilter;
 async fn main() -> Result<()> {
     // Log messages to the terminal. RUST_LOG=debug shows more.
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
         .init();
 
     // 1. Read settings.
     let host = std::env::var("MINIRDS_HOST").context("MINIRDS_HOST must be set, e.g. host1")?;
-    let agent_url = std::env::var("MINIRDS_AGENT_URL").unwrap_or_else(|_| format!("http://{host}:7000"));
+    let agent_url =
+        std::env::var("MINIRDS_AGENT_URL").unwrap_or_else(|_| format!("http://{host}:7000"));
     let endpoints: Vec<String> = std::env::var("MINIRDS_ETCD")
         .unwrap_or_else(|_| "http://127.0.0.1:2379".into())
         .split(',')
@@ -56,10 +59,25 @@ async fn main() -> Result<()> {
     // 4. Start the four loops: "I'm alive", "here's what I see",
     //    "do what the controller says", "lock stale primaries".
     let (lease_tx, _lease_rx) = watch::channel(None);
-    let info = HostInfo { host: host.clone(), agent_url };
+    let info = HostInfo {
+        host: host.clone(),
+        agent_url,
+    };
     let lease = tokio::spawn(run_lease_loop(client.clone(), info, lease_tx));
-    let status = tokio::spawn(run_status_loop(client.clone(), rt.clone(), host.clone(), epoch_seen.clone(), fenced.clone()));
-    let fence = tokio::spawn(run_fence_loop(client.clone(), rt.clone(), host.clone(), epoch_seen.clone(), fenced));
+    let status = tokio::spawn(run_status_loop(
+        client.clone(),
+        rt.clone(),
+        host.clone(),
+        epoch_seen.clone(),
+        fenced.clone(),
+    ));
+    let fence = tokio::spawn(run_fence_loop(
+        client.clone(),
+        rt.clone(),
+        host.clone(),
+        epoch_seen.clone(),
+        fenced,
+    ));
     let commands = tokio::spawn(run_command_loop(client, rt, host, epoch_seen));
 
     // 5. Run until a loop stops (it shouldn't) or someone presses Ctrl+C / docker stop.

@@ -174,14 +174,45 @@ once placement happens.
   is tested on its own. `changed` compares against the stored values, so a pass that finds
   nothing to change writes nothing.
 - **The reconciler is level-triggered.** It watches `/minirds/clusters/` and wakes on each
-  event or every 5 s. Each wake re-reads everything, so a missed watch event is caught on
-  the next tick. If the watch breaks, it is re-created.
+  event or every 5 s. Status reports are the exception: agents rewrite them every second, so
+  they do not wake it, and the 5 s tick reads them. Each wake re-reads everything, so a
+  missed watch event is caught on the next tick. If the watch breaks, it is re-created.
 - **`writer_port` is 0 in etcd while unassigned.** The API shows that as `null`.
 - **Keys are never hardcoded in the controller.** Use `common::keys`. Cluster IDs are
   extracted from keys with `keys::cluster_of`, not string suffix matching.
 - **The controller never puts `status/*` or `hosts/*`.** Agents own those keys. The one
   exception to leaving them alone is that cluster removal deletes the cluster's `status/*`
   keys (see Deletion).
+
+## Failure detection
+
+Each pass, for every member of an `available` cluster that is not being deleted, the
+controller decides how healthy the member is (`common::MemberHealth`). It uses two signals
+and keeps them apart: the agent (its `hosts/{h}` lease and its status report) and the
+database itself (`common::pg::direct_check`). A dead agent alone is not a failure.
+
+| Host lease | Status | Direct DB check | Health |
+|---|---|---|---|
+| live | fresh, `db_reachable` true | not run | `Healthy` |
+| live | fresh, `db_reachable` false | not run | `Unreachable` |
+| live | missing or stale | answers | `Suspect` (agent stuck, database fine) |
+| live | missing or stale | silent | `Unreachable` |
+| gone | any | answers | `AgentLost` (agent down, database fine) |
+| gone | any | silent | `Unreachable` |
+
+A status is stale once it is `STALE_AFTER` (5 s) old. A member becomes `Failed` when it has
+been `Unreachable` on every pass for at least `FAIL_AFTER` (9 s) and over at least
+`GRACE_PASSES` (3) passes, which is about 10 to 15 s after its database stops. `Suspect` and
+`AgentLost` never count toward failure. The streak is kept in memory, so a controller restart
+only delays a verdict.
+
+This step only observes. It logs one line per member and keeps the verdicts for failover
+(step 4), which will act on `Failed`. It writes nothing to etcd. Clusters that are
+`creating` or being deleted are skipped.
+
+The direct check reaches Postgres by container name (for example `orders-0:5432`), so it
+only works when the controller runs on the `minirds` Docker network. With `cargo run` on a
+laptop every member will log `Unreachable` and then `Failed`; ignore that.
 
 ## Not in this step
 
