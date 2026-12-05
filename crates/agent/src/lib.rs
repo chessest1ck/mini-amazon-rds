@@ -1,5 +1,6 @@
-//! The host agent's building blocks. main.rs wires them together (Task 6).
+//! The host agent's building blocks. main.rs wires them together.
 
+pub mod commands;
 pub mod heartbeat;
 pub mod pgconf;
 pub mod runtime;

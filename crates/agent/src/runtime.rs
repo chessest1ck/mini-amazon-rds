@@ -25,7 +25,7 @@ pub const NETWORK: &str = "minirds";
 const DATA_DIR: &str = "/var/lib/postgresql/data";
 
 /// Everything needed to create one Postgres container.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct InstanceSpec {
     pub instance: InstanceId,
     pub cluster: ClusterId,
@@ -41,6 +41,8 @@ pub fn volume_name(i: &InstanceId) -> String {
     format!("minirds-{i}")
 }
 
+/// Cheap to clone: every clone talks to the same Docker.
+#[derive(Clone)]
 pub struct Runtime {
     docker: Docker,
 }
