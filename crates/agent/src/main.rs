@@ -12,6 +12,7 @@ use anyhow::{Context, Result};
 use common::HostInfo;
 use etcd_client::Client;
 use minirds_agent::commands::run_command_loop;
+use minirds_agent::fence::run_fence_loop;
 use minirds_agent::heartbeat::run_lease_loop;
 use minirds_agent::runtime::Runtime;
 use minirds_agent::status::{run_status_loop, seed_epoch_seen};
@@ -50,12 +51,15 @@ async fn main() -> Result<()> {
         }
     };
     let epoch_seen = Arc::new(Mutex::new(seen));
+    let fenced = Arc::new(Mutex::new(Default::default()));
 
-    // 4. Start the three loops: "I'm alive", "here's what I see", "do what the controller says".
+    // 4. Start the four loops: "I'm alive", "here's what I see",
+    //    "do what the controller says", "lock stale primaries".
     let (lease_tx, _lease_rx) = watch::channel(None);
     let info = HostInfo { host: host.clone(), agent_url };
     let lease = tokio::spawn(run_lease_loop(client.clone(), info, lease_tx));
-    let status = tokio::spawn(run_status_loop(client.clone(), rt.clone(), host.clone(), epoch_seen.clone()));
+    let status = tokio::spawn(run_status_loop(client.clone(), rt.clone(), host.clone(), epoch_seen.clone(), fenced.clone()));
+    let fence = tokio::spawn(run_fence_loop(client.clone(), rt.clone(), host.clone(), epoch_seen.clone(), fenced));
     let commands = tokio::spawn(run_command_loop(client, rt, host, epoch_seen));
 
     // 5. Run until a loop stops (it shouldn't) or someone presses Ctrl+C / docker stop.
@@ -63,6 +67,7 @@ async fn main() -> Result<()> {
         r = lease => error!(?r, "lease loop stopped"),
         r = status => error!(?r, "status loop stopped"),
         r = commands => error!(?r, "command loop stopped"),
+        r = fence => error!(?r, "fence loop stopped"),
         _ = shutdown_signal() => info!("shutting down"),
     }
     Ok(())
