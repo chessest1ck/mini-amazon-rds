@@ -3,7 +3,8 @@
 //!
 //! Design: level-triggered. Every wake-up (a watch event or the 5 s tick) re-reads all
 //! clusters and their instance statuses. The watch only makes the loop react sooner;
-//! the timer means a missed watch event is caught on the next tick.
+//! the timer means a missed watch event is caught on the next tick. Status reports do not
+//! wake the loop: agents rewrite them every second, so the tick reads them instead.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
@@ -11,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use common::health::Utc;
 use common::{ClusterId, ClusterPhase, InstanceId, MemberHealth, Role, keys};
-use etcd_client::{Client, WatchOptions, WatchStream};
+use etcd_client::{Client, WatchOptions, WatchResponse, WatchStream};
 use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 
@@ -45,7 +46,8 @@ pub async fn run(client: Client, port_range: RangeInclusive<u16>) {
             Some(stream) => tokio::select! {
                 _ = tick.tick() => Wake::Tick,
                 msg = stream.message() => match msg {
-                    Ok(Some(_)) => Wake::Event,
+                    Ok(Some(resp)) if wakes_loop(&resp) => Wake::Event,
+                    Ok(Some(_)) => continue,
                     Ok(None) => { warn!("watch stream ended"); Wake::WatchBroken }
                     Err(e) => { warn!("watch error: {e}"); Wake::WatchBroken }
                 },
@@ -62,6 +64,19 @@ pub async fn run(client: Client, port_range: RangeInclusive<u16>) {
         }
         reconcile_all(&client, &port_range, &PgProbe, &mut tracker, &mut health).await;
     }
+}
+
+/// Whether a watch message is a reason to reconcile now.
+fn wakes_loop(resp: &WatchResponse) -> bool {
+    resp.events()
+        .iter()
+        .filter_map(|event| event.kv())
+        .any(|kv| kv.key_str().is_ok_and(is_wake_key))
+}
+
+/// True for any cluster key except a status report.
+fn is_wake_key(key: &str) -> bool {
+    keys::cluster_of(key).is_some_and(|c| !key.starts_with(&keys::status_prefix(c)))
 }
 
 async fn open_watch(client: &Client) -> Option<WatchStream> {
@@ -238,5 +253,19 @@ fn log_health(cluster: &str, r: &MemberReport) {
             cluster, %instance, %host, ?health,
             "detect: member FAILED, database unreachable past the grace period"
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_reports_do_not_wake_the_loop() {
+        assert!(!is_wake_key(&keys::status("orders", "orders-0")));
+        assert!(is_wake_key(&keys::spec("orders")));
+        assert!(is_wake_key(&keys::topology("orders")));
+        // A cluster that happens to be called "status" still wakes the loop.
+        assert!(is_wake_key(&keys::spec("status")));
     }
 }

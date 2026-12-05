@@ -174,8 +174,9 @@ once placement happens.
   is tested on its own. `changed` compares against the stored values, so a pass that finds
   nothing to change writes nothing.
 - **The reconciler is level-triggered.** It watches `/minirds/clusters/` and wakes on each
-  event or every 5 s. Each wake re-reads everything, so a missed watch event is caught on
-  the next tick. If the watch breaks, it is re-created.
+  event or every 5 s. Status reports are the exception: agents rewrite them every second, so
+  they do not wake it, and the 5 s tick reads them. Each wake re-reads everything, so a
+  missed watch event is caught on the next tick. If the watch breaks, it is re-created.
 - **`writer_port` is 0 in etcd while unassigned.** The API shows that as `null`.
 - **Keys are never hardcoded in the controller.** Use `common::keys`. Cluster IDs are
   extracted from keys with `keys::cluster_of`, not string suffix matching.
