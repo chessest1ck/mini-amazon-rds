@@ -7,3 +7,4 @@ pub mod heartbeat;
 pub mod pgconf;
 pub mod runtime;
 pub mod status;
+pub mod sync;
