@@ -10,8 +10,8 @@ use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 
 use common::{
-    AgentCommand, ClusterPhase, ClusterSpec, CommandAction, HostInfo, InstanceStatus, Member,
-    ReplicationMode, Role, Topology, instance_id, keys,
+    AgentCommand, ClusterPhase, ClusterSpec, CommandAction, HostInfo, InstanceId, InstanceStatus,
+    Member, ReplicationMode, Role, Topology, instance_id, keys,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -82,6 +82,9 @@ pub fn plan(
         if next.writer_port == 0 && !next.members.is_empty() {
             next.writer_port = free_port.unwrap_or(0);
         }
+        // Recomputed every pass, so it follows the mode and the current primary, and fills
+        // in topologies that were stored without it.
+        next.sync_names = sync_names(&next, spec.mode);
         for m in next.members.clone() {
             let action = run_action(&next, &m, spec.mode);
             planned.push(command(cluster, &m, next.epoch, action));
@@ -162,6 +165,19 @@ fn place(next: &mut Topology, cluster: &str, replicas: u32, live: &[HostInfo]) {
     next.members = members;
     next.next_ordinal = ordinal;
     next.epoch = 1;
+}
+
+/// The replicas a commit may wait for: every member except the primary in sync mode, and
+/// none in async mode. Postgres waits for any one of them.
+fn sync_names(next: &Topology, mode: ReplicationMode) -> Vec<InstanceId> {
+    if mode == ReplicationMode::Async {
+        return Vec::new();
+    }
+    next.members
+        .iter()
+        .filter(|m| next.primary.as_deref() != Some(m.instance.as_str()))
+        .map(|m| m.instance.clone())
+        .collect()
 }
 
 fn run_action(next: &Topology, m: &Member, mode: ReplicationMode) -> CommandAction {
@@ -349,6 +365,72 @@ mod tests {
             }
         );
         assert!(p.delete_keys.is_empty());
+    }
+
+    fn sync_spec(deleting: bool) -> ClusterSpec {
+        ClusterSpec {
+            mode: ReplicationMode::Sync,
+            ..spec(2, deleting)
+        }
+    }
+
+    #[test]
+    fn async_placement_has_no_sync_names() {
+        assert!(placed().topology.sync_names.is_empty());
+    }
+
+    #[test]
+    fn sync_placement_lists_every_replica() {
+        let live = [host("h1"), host("h2"), host("h3")];
+        let p = plan(&sync_spec(false), &fresh(), &[], &live, &[]);
+        assert_eq!(p.topology.sync_names, ["orders-1", "orders-2"]);
+        assert_eq!(
+            action_of(&p.commands, "orders-0"),
+            CommandAction::Run {
+                role: Role::Primary,
+                upstream: None,
+                mode: ReplicationMode::Sync,
+            }
+        );
+    }
+
+    #[test]
+    fn missing_sync_names_are_filled_once() {
+        // Placed as async, then the stored spec is changed to sync.
+        let first = placed();
+        let live = [host("h1"), host("h2"), host("h3")];
+        let filled = plan(
+            &sync_spec(false),
+            &first.topology,
+            &[],
+            &live,
+            &first.commands,
+        );
+        assert_eq!(filled.topology.sync_names, ["orders-1", "orders-2"]);
+        assert!(filled.changed);
+
+        let again = plan(
+            &sync_spec(false),
+            &filled.topology,
+            &[],
+            &live,
+            &filled.commands,
+        );
+        assert!(!again.changed);
+    }
+
+    #[test]
+    fn deleting_keeps_sync_names() {
+        let live = [host("h1"), host("h2"), host("h3")];
+        let first = plan(&sync_spec(false), &fresh(), &[], &live, &[]);
+        let p = plan(
+            &sync_spec(true),
+            &first.topology,
+            &healthy_statuses(),
+            &live,
+            &first.commands,
+        );
+        assert_eq!(p.topology.sync_names, first.topology.sync_names);
     }
 
     #[test]

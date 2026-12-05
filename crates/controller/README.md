@@ -41,7 +41,11 @@ B=http://127.0.0.1:8080
 curl -s -X POST $B/clusters -H 'content-type: application/json' \
   -d '{"name":"orders","replicas":2}'
 
-# Same name, different replicas: 409
+# A synchronous cluster. "mode" is "async" (the default) or "sync".
+curl -s -X POST $B/clusters -H 'content-type: application/json' \
+  -d '{"name":"payments","replicas":2,"mode":"sync"}'
+
+# Same name, different replicas or mode: 409
 curl -s -X POST $B/clusters -H 'content-type: application/json' \
   -d '{"name":"orders","replicas":3}'
 
@@ -52,7 +56,8 @@ curl -s -X DELETE $B/clusters/orders   # soft delete (202); idempotent
 
 Names must match `^[a-z][a-z0-9-]{2,30}$`. `replicas` is the number of standby
 replicas, not counting the primary, so `replicas: 2` means three instances in total.
-It must be 0 to 4, which keeps the total at five or fewer.
+It must be 0 to 4, which keeps the total at five or fewer. `mode` is optional and defaults to
+`async`. `sync` needs at least 1 replica (400 otherwise).
 
 Responses are flat and use the same field names as the request:
 
@@ -82,6 +87,10 @@ does the following:
   holds. A deleted cluster frees its port once it is removed.
 - Writes the primary's instance id to `/minirds/clusters/{c}/primary`, as plain text, in
   the same transaction as the topology.
+
+In `sync` mode `topology.sync_names` lists every member except the primary, and in `async`
+mode it is empty. A commit waits for any one of the listed replicas, not all of them. The
+list is recomputed on every pass, so a topology stored without it is filled in.
 
 With fewer than `N + 1` live hosts, or no free port, nothing is placed and the cluster stays
 `creating`. A topology placed earlier without a port gets a port and its `primary` key on a

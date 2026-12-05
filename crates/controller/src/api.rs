@@ -3,7 +3,7 @@
 //!
 //! Requests and responses use the same flat field names (`name`, `replicas`, ...).
 //!
-//! - POST   /clusters          {name, replicas} -> 202 ClusterView
+//! - POST   /clusters          {name, replicas, mode?} -> 202 ClusterView
 //! - GET    /clusters                           -> 200 [ClusterView]
 //! - GET    /clusters/{name}                    -> 200 ClusterView | 404
 //! - DELETE /clusters/{name}                    -> 202 ClusterView | 404
@@ -43,6 +43,8 @@ pub fn router(state: AppState) -> Router {
 pub struct CreateClusterRequest {
     pub name: String,
     pub replicas: u32,
+    /// `async` when left out.
+    pub mode: Option<ReplicationMode>,
 }
 
 /// Response shape for one cluster. Field names match the create request.
@@ -120,24 +122,35 @@ fn check_name(name: &str) -> Result<(), ApiError> {
     }
 }
 
-async fn create_cluster(
-    State(st): State<AppState>,
-    Json(req): Json<CreateClusterRequest>,
-) -> Result<Response, ApiError> {
+/// Validate a create request and turn it into the spec to store.
+fn new_spec(req: &CreateClusterRequest) -> Result<ClusterSpec, ApiError> {
     check_name(&req.name)?;
     if req.replicas > MAX_REPLICAS {
         return Err(ApiError::BadRequest(format!(
             "replicas must be between 0 and {MAX_REPLICAS} (standbys, not counting the primary)"
         )));
     }
-
-    let spec = ClusterSpec {
+    let mode = req.mode.unwrap_or(ReplicationMode::Async);
+    // With no standby there is nothing to wait for, so sync would silently act like async.
+    if mode == ReplicationMode::Sync && req.replicas == 0 {
+        return Err(ApiError::BadRequest(
+            "sync mode needs at least 1 replica".to_string(),
+        ));
+    }
+    Ok(ClusterSpec {
         id: req.name.clone(),
         replicas: req.replicas,
-        mode: ReplicationMode::Async,
+        mode,
         restore: None,
         deleting: false,
-    };
+    })
+}
+
+async fn create_cluster(
+    State(st): State<AppState>,
+    Json(req): Json<CreateClusterRequest>,
+) -> Result<Response, ApiError> {
+    let spec = new_spec(&req)?;
 
     match store::create_cluster(&st.etcd, spec.clone()).await? {
         CreateOutcome::Created(rec) => {
@@ -187,5 +200,42 @@ async fn delete_cluster(
         DeleteOutcome::Conflict => Err(ApiError::Conflict(
             "cluster changed while deleting; retry".to_string(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(body: serde_json::Value) -> CreateClusterRequest {
+        serde_json::from_value(body).unwrap()
+    }
+
+    #[test]
+    fn mode_defaults_to_async() {
+        let spec = new_spec(&request(json!({"name": "orders", "replicas": 2}))).unwrap();
+        assert_eq!(spec.mode, ReplicationMode::Async);
+    }
+
+    #[test]
+    fn sync_mode_is_accepted() {
+        let body = json!({"name": "orders", "replicas": 2, "mode": "sync"});
+        let spec = new_spec(&request(body)).unwrap();
+        assert_eq!(spec.mode, ReplicationMode::Sync);
+    }
+
+    #[test]
+    fn sync_mode_without_replicas_is_rejected() {
+        let body = json!({"name": "orders", "replicas": 0, "mode": "sync"});
+        assert!(matches!(
+            new_spec(&request(body)),
+            Err(ApiError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn unknown_mode_does_not_parse() {
+        let body = json!({"name": "orders", "replicas": 2, "mode": "quorum"});
+        assert!(serde_json::from_value::<CreateClusterRequest>(body).is_err());
     }
 }
