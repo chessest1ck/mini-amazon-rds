@@ -44,7 +44,11 @@ impl Config {
             format!("MINIRDS_PORT_RANGE={range_raw:?} is not a port range like 6500-6599")
         })?;
 
-        Ok(Self { etcd_endpoints, listen_addr, port_range })
+        Ok(Self {
+            etcd_endpoints,
+            listen_addr,
+            port_range,
+        })
     }
 }
 
@@ -62,8 +66,10 @@ mod tests {
     use std::collections::HashMap;
 
     fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
-        let map: HashMap<String, String> =
-            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
         move |k| map.get(k).cloned()
     }
 
@@ -83,7 +89,15 @@ mod tests {
 
     #[test]
     fn rejects_bad_port_range() {
-        for bad in ["", "6500", "6599-6500", "0-10", "a-b", "6500-70000", "1-2-3"] {
+        for bad in [
+            "",
+            "6500",
+            "6599-6500",
+            "0-10",
+            "a-b",
+            "6500-70000",
+            "1-2-3",
+        ] {
             let err = Config::from_lookup(env(&[("MINIRDS_PORT_RANGE", bad)])).unwrap_err();
             assert!(err.contains("MINIRDS_PORT_RANGE"), "{bad:?}");
         }
@@ -96,7 +110,10 @@ mod tests {
             " http://a:2379 , http://b:2379,,http://c:2379 ",
         )]))
         .unwrap();
-        assert_eq!(cfg.etcd_endpoints, vec!["http://a:2379", "http://b:2379", "http://c:2379"]);
+        assert_eq!(
+            cfg.etcd_endpoints,
+            vec!["http://a:2379", "http://b:2379", "http://c:2379"]
+        );
     }
 
     #[test]
