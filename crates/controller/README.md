@@ -199,10 +199,11 @@ database itself (`common::pg::direct_check`). A dead agent alone is not a failur
 | gone | any | answers | `AgentLost` (agent down, database fine) |
 | gone | any | silent | `Unreachable` |
 
-A status is stale after `STALE_AFTER` (5 s). A member that is `Unreachable` for
-`GRACE_PASSES` (3) passes in a row, about 15 s, becomes `Failed`. `Suspect` and `AgentLost`
-never count toward failure. The streak is kept in memory, so a controller restart only
-delays a verdict.
+A status is stale once it is `STALE_AFTER` (5 s) old. A member becomes `Failed` when it has
+been `Unreachable` on every pass for at least `FAIL_AFTER` (9 s) and over at least
+`GRACE_PASSES` (3) passes, which is about 10 to 15 s after its database stops. `Suspect` and
+`AgentLost` never count toward failure. The streak is kept in memory, so a controller restart
+only delays a verdict.
 
 This step only observes. It logs one line per member and keeps the verdicts for failover
 (step 4), which will act on `Failed`. It writes nothing to etcd. Clusters that are

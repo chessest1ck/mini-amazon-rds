@@ -3,31 +3,38 @@
 //! Two signals, kept apart on purpose. The agent's host lease (`hosts/{h}`) and its status
 //! report tell us the agent is alive. A direct database check (`common::pg::direct_check`)
 //! tells us the database is alive. A dead agent alone is NOT a failure: only a database
-//! that stops answering is. A member must stay unreachable for `GRACE_PASSES` passes in a
-//! row before it counts as `Failed`.
+//! that stops answering is. A member counts as `Failed` once it has been unreachable on
+//! every pass for at least `FAIL_AFTER`, over at least `GRACE_PASSES` passes.
 //!
 //! Nothing here writes to etcd, and nothing acts on `Failed` yet; step 4 (failover) will.
 //! `classify` and `FailureTracker` are pure, in the same spirit as `plan.rs`.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::health::{DateTime, Utc};
 use common::{HostId, InstanceId, InstanceStatus, Member, MemberHealth, instance_addr};
 use tracing::warn;
 
-/// A status older than this is stale. The agent reports every 1 s and holds a 5 s lease.
+/// A status this old or older is stale. The agent reports every 1 s and holds a 5 s lease.
 /// TODO(friend-b): keep in step with `REPORT_EVERY` and `LEASE_TTL_SECS` in the agent.
 pub const STALE_AFTER: Duration = Duration::from_secs(5);
 
-/// How many reconcile passes in a row a member must be unreachable before it is `Failed`.
-/// One pass is one tick (5 s), so about 15 s.
+/// The fewest passes in a row a member must be unreachable before it can be `Failed`.
+/// This stops two observations far apart, with nothing checked in between, from being enough.
 pub const GRACE_PASSES: u32 = 3;
+
+/// How long a member must have been unreachable, counted from the first pass that saw it,
+/// before it can be `Failed`. Passes are not evenly spaced (a topology change runs one
+/// early), so counting passes alone is not enough. Just under two 5 s ticks, so the third
+/// tick counts even if it runs a little early. With the time to notice the first miss, a
+/// database is `Failed` about 10 to 15 s after it stops.
+pub const FAIL_AFTER: Duration = Duration::from_secs(9);
 
 fn is_fresh(status: &InstanceStatus, now: DateTime<Utc>) -> bool {
     match (now - status.reported_at).to_std() {
-        Ok(age) => age <= STALE_AFTER,
+        Ok(age) => age < STALE_AFTER,
         // `reported_at` is ahead of our clock. Treat it as fresh.
         Err(_) => true,
     }
@@ -47,14 +54,12 @@ pub fn classify(
     now: DateTime<Utc>,
     db_up: Option<bool>,
 ) -> MemberHealth {
-    if lease_live {
-        if let Some(s) = status.filter(|s| is_fresh(s, now)) {
-            return if s.db_reachable {
-                MemberHealth::Healthy
-            } else {
-                MemberHealth::Unreachable
-            };
-        }
+    if lease_live && let Some(s) = status.filter(|s| is_fresh(s, now)) {
+        return if s.db_reachable {
+            MemberHealth::Healthy
+        } else {
+            MemberHealth::Unreachable
+        };
     }
     let up = db_up.unwrap_or_else(|| {
         warn!("detect: a database check was needed but has no result; treating it as down");
@@ -67,26 +72,36 @@ pub fn classify(
     }
 }
 
-/// Remembers, per instance, how many passes in a row it has been `Unreachable`.
-/// Lives in memory on the controller. After a restart the count starts again, which only
+/// One instance's current run of `Unreachable` passes.
+#[derive(Debug)]
+struct Streak {
+    since: Instant,
+    passes: u32,
+}
+
+/// Remembers, per instance, since when and for how many passes it has been `Unreachable`.
+/// Lives in memory on the controller. After a restart the streak starts again, which only
 /// delays a failure verdict; it never invents one.
 #[derive(Debug, Default)]
 pub struct FailureTracker {
-    counts: HashMap<InstanceId, u32>,
+    streaks: HashMap<InstanceId, Streak>,
 }
 
 impl FailureTracker {
-    /// Record this pass's health for one instance and return the verdict: `Failed` once it
-    /// has been `Unreachable` for `GRACE_PASSES` passes in a row, otherwise `health`
-    /// unchanged. Any other state resets the count.
-    pub fn observe(&mut self, instance: &str, health: MemberHealth) -> MemberHealth {
+    /// Record the health one pass saw at `at` and return the verdict: `Failed` once the
+    /// instance has been `Unreachable` for `FAIL_AFTER` and `GRACE_PASSES` passes in a row,
+    /// otherwise `health` unchanged. Any other state ends the streak.
+    pub fn observe(&mut self, instance: &str, health: MemberHealth, at: Instant) -> MemberHealth {
         if health != MemberHealth::Unreachable {
-            self.counts.remove(instance);
+            self.streaks.remove(instance);
             return health;
         }
-        let count = self.counts.entry(instance.to_string()).or_insert(0);
-        *count = count.saturating_add(1);
-        if *count >= GRACE_PASSES {
+        let streak = self.streaks.entry(instance.to_string()).or_insert(Streak {
+            since: at,
+            passes: 0,
+        });
+        streak.passes = streak.passes.saturating_add(1);
+        if streak.passes >= GRACE_PASSES && at.duration_since(streak.since) >= FAIL_AFTER {
             MemberHealth::Failed
         } else {
             health
@@ -95,7 +110,7 @@ impl FailureTracker {
 
     /// Forget instances that are not in `keep` (deleted, or their cluster is not being watched).
     pub fn retain(&mut self, keep: &HashSet<InstanceId>) {
-        self.counts.retain(|instance, _| keep.contains(instance));
+        self.streaks.retain(|instance, _| keep.contains(instance));
     }
 }
 
@@ -131,6 +146,7 @@ pub async fn assess<P: DbProbe>(
     statuses: &[InstanceStatus],
     live_hosts: &HashSet<&str>,
     now: DateTime<Utc>,
+    at: Instant,
 ) -> Vec<MemberReport> {
     // The status reported for this exact member: same instance and same host.
     let status_of = |m: &Member| {
@@ -171,7 +187,7 @@ pub async fn assess<P: DbProbe>(
             MemberReport {
                 instance: m.instance.clone(),
                 host: m.host.clone(),
-                health: tracker.observe(&m.instance, raw),
+                health: tracker.observe(&m.instance, raw, at),
             }
         })
         .collect()
@@ -268,79 +284,100 @@ mod tests {
     #[test]
     fn freshness_boundary() {
         let ok = fresh_ok();
-        // Exactly STALE_AFTER old is still fresh; one second more is stale.
-        assert!(!needs_probe(true, Some(&ok), at("2026-01-01T00:00:05Z")));
-        assert!(needs_probe(true, Some(&ok), at("2026-01-01T00:00:06Z")));
+        // Just under STALE_AFTER old is fresh; exactly STALE_AFTER is stale.
+        assert!(!needs_probe(
+            true,
+            Some(&ok),
+            at("2026-01-01T00:00:04.999Z")
+        ));
+        assert!(needs_probe(true, Some(&ok), at("2026-01-01T00:00:05Z")));
         // A report from slightly in the future (clock skew) is fresh.
         assert!(!needs_probe(true, Some(&ok), at("2025-12-31T23:59:59Z")));
+    }
+
+    /// `secs` after an arbitrary start.
+    fn after(start: Instant, secs: u64) -> Instant {
+        start + Duration::from_secs(secs)
     }
 
     #[test]
     fn tracker_fails_after_the_grace_period() {
         let mut t = FailureTracker::default();
-        for _ in 1..GRACE_PASSES {
-            assert_eq!(
-                t.observe("orders-0", MemberHealth::Unreachable),
-                MemberHealth::Unreachable
-            );
-        }
+        let t0 = Instant::now();
+        let down = MemberHealth::Unreachable;
+        assert_eq!(t.observe("orders-0", down, t0), down);
+        assert_eq!(t.observe("orders-0", down, after(t0, 5)), down);
         assert_eq!(
-            t.observe("orders-0", MemberHealth::Unreachable),
+            t.observe("orders-0", down, after(t0, 10)),
             MemberHealth::Failed
         );
         assert_eq!(
-            t.observe("orders-0", MemberHealth::Unreachable),
+            t.observe("orders-0", down, after(t0, 15)),
             MemberHealth::Failed,
             "stays failed while unreachable"
         );
     }
 
     #[test]
+    fn many_quick_passes_do_not_fail_early() {
+        let mut t = FailureTracker::default();
+        let t0 = Instant::now();
+        let down = MemberHealth::Unreachable;
+        for ms in 0..30 {
+            let at = t0 + Duration::from_millis(ms * 100);
+            assert_eq!(t.observe("orders-0", down, at), down);
+        }
+        assert_eq!(
+            t.observe("orders-0", down, t0 + FAIL_AFTER),
+            MemberHealth::Failed
+        );
+    }
+
+    #[test]
+    fn a_long_gap_alone_does_not_fail() {
+        let mut t = FailureTracker::default();
+        let t0 = Instant::now();
+        let down = MemberHealth::Unreachable;
+        assert_eq!(t.observe("orders-0", down, t0), down);
+        // Long after FAIL_AFTER, but only the second pass.
+        assert_eq!(t.observe("orders-0", down, after(t0, 60)), down);
+    }
+
+    #[test]
     fn suspect_and_agent_lost_never_fail() {
         let mut t = FailureTracker::default();
-        for _ in 0..(GRACE_PASSES * 3) {
-            assert_eq!(
-                t.observe("orders-0", MemberHealth::Suspect),
-                MemberHealth::Suspect
-            );
-            assert_eq!(
-                t.observe("orders-0", MemberHealth::AgentLost),
-                MemberHealth::AgentLost
-            );
+        let t0 = Instant::now();
+        for pass in 0..10 {
+            for health in [MemberHealth::Suspect, MemberHealth::AgentLost] {
+                assert_eq!(t.observe("orders-0", health, after(t0, pass * 5)), health);
+            }
         }
     }
 
     #[test]
-    fn a_good_pass_resets_the_count() {
+    fn a_good_pass_resets_the_streak() {
         let mut t = FailureTracker::default();
-        for _ in 1..GRACE_PASSES {
-            t.observe("orders-0", MemberHealth::Unreachable);
-        }
-        t.observe("orders-0", MemberHealth::Healthy);
-        for _ in 1..GRACE_PASSES {
-            assert_eq!(
-                t.observe("orders-0", MemberHealth::Unreachable),
-                MemberHealth::Unreachable
-            );
+        let t0 = Instant::now();
+        let down = MemberHealth::Unreachable;
+        t.observe("orders-0", down, t0);
+        t.observe("orders-0", down, after(t0, 5));
+        t.observe("orders-0", MemberHealth::Healthy, after(t0, 8));
+        for secs in [10, 15] {
+            assert_eq!(t.observe("orders-0", down, after(t0, secs)), down);
         }
     }
 
     #[test]
-    fn counts_are_per_instance_and_can_be_dropped() {
+    fn streaks_are_per_instance_and_can_be_dropped() {
         let mut t = FailureTracker::default();
-        for _ in 0..GRACE_PASSES {
-            t.observe("orders-0", MemberHealth::Unreachable);
-        }
-        assert_eq!(
-            t.observe("orders-1", MemberHealth::Unreachable),
-            MemberHealth::Unreachable
-        );
+        let t0 = Instant::now();
+        let down = MemberHealth::Unreachable;
+        t.observe("orders-0", down, t0);
+        t.observe("orders-0", down, after(t0, 5));
+        assert_eq!(t.observe("orders-1", down, after(t0, 10)), down);
         t.retain(&HashSet::from(["orders-1".to_string()]));
-        // orders-0 was forgotten, so it starts counting again.
-        assert_eq!(
-            t.observe("orders-0", MemberHealth::Unreachable),
-            MemberHealth::Unreachable
-        );
+        // orders-0 was forgotten, so it starts again.
+        assert_eq!(t.observe("orders-0", down, after(t0, 10)), down);
     }
 
     #[derive(Clone)]
@@ -371,7 +408,11 @@ mod tests {
     }
 
     fn health_of(reports: &[MemberReport], instance: &str) -> MemberHealth {
-        reports.iter().find(|r| r.instance == instance).unwrap().health
+        reports
+            .iter()
+            .find(|r| r.instance == instance)
+            .unwrap()
+            .health
     }
 
     #[tokio::test]
@@ -385,7 +426,16 @@ mod tests {
         let probe = FakeProbe::new(&[("orders-0:5432", true), ("orders-1:5432", false)]);
         let mut tracker = FailureTracker::default();
 
-        let r = assess(&probe, &mut tracker, &members(), &statuses, &live, now).await;
+        let r = assess(
+            &probe,
+            &mut tracker,
+            &members(),
+            &statuses,
+            &live,
+            now,
+            Instant::now(),
+        )
+        .await;
         assert_eq!(health_of(&r, "orders-0"), MemberHealth::AgentLost);
         assert_eq!(health_of(&r, "orders-1"), MemberHealth::Unreachable);
         assert_eq!(health_of(&r, "orders-2"), MemberHealth::Healthy);
@@ -403,8 +453,10 @@ mod tests {
         let probe = FakeProbe::new(&[]);
         let mut tracker = FailureTracker::default();
 
+        let t0 = Instant::now();
         for pass in 1..=GRACE_PASSES {
-            let r = assess(&probe, &mut tracker, &members(), &statuses, &live, now).await;
+            let at = after(t0, u64::from(pass - 1) * 5);
+            let r = assess(&probe, &mut tracker, &members(), &statuses, &live, now, at).await;
             let want = if pass < GRACE_PASSES {
                 MemberHealth::Unreachable
             } else {
@@ -421,10 +473,23 @@ mod tests {
         let now = at("2026-01-01T00:00:01Z");
         let live: HashSet<&str> = HashSet::from(["h1", "h2", "h3"]);
         let statuses = vec![status("orders-1", "h9", true, T0)];
-        let probe = FakeProbe::new(&[("orders-0:5432", true), ("orders-1:5432", true), ("orders-2:5432", true)]);
+        let probe = FakeProbe::new(&[
+            ("orders-0:5432", true),
+            ("orders-1:5432", true),
+            ("orders-2:5432", true),
+        ]);
         let mut tracker = FailureTracker::default();
 
-        let r = assess(&probe, &mut tracker, &members(), &statuses, &live, now).await;
+        let r = assess(
+            &probe,
+            &mut tracker,
+            &members(),
+            &statuses,
+            &live,
+            now,
+            Instant::now(),
+        )
+        .await;
         // No matching status, lease live, database answers.
         assert_eq!(health_of(&r, "orders-1"), MemberHealth::Suspect);
     }

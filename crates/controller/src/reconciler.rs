@@ -1,4 +1,5 @@
-//! Reconciler skeleton. Step 1: observe and log desired vs actual state. It takes no actions yet.
+//! The reconcile loop: read what is stored, plan each cluster, apply the plan, and judge the
+//! health of running members.
 //!
 //! Design: level-triggered. Every wake-up (a watch event or the 5 s tick) re-reads all
 //! clusters and their instance statuses. The watch only makes the loop react sooner;
@@ -6,11 +7,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::health::Utc;
 use common::{ClusterId, ClusterPhase, InstanceId, MemberHealth, Role, keys};
 use etcd_client::{Client, WatchOptions, WatchStream};
+use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 
 use crate::detect::{self, FailureTracker, MemberReport, PgProbe};
@@ -26,6 +28,8 @@ enum Wake {
 
 pub async fn run(client: Client, port_range: RangeInclusive<u16>) {
     let mut tick = tokio::time::interval(TICK);
+    // After a slow pass, wait a full tick again instead of running the missed ones at once.
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut watch: Option<WatchStream> = None;
     // Failure detection state. The tracker remembers unreachable streaks between passes.
     // `health` is this pass's verdict per cluster, kept for step 4 (failover) to read.
@@ -170,6 +174,7 @@ async fn reconcile_all(
                 &statuses,
                 &live_ids,
                 Utc::now(),
+                Instant::now(),
             )
             .await;
             for r in &reports {
