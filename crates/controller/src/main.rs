@@ -2,6 +2,7 @@ mod api;
 mod config;
 mod detect;
 mod etcd;
+mod leader;
 mod plan;
 mod reconciler;
 mod store;
@@ -43,7 +44,13 @@ async fn main() {
     };
     info!("connected to etcd");
 
-    tokio::spawn(reconciler::run(client.clone(), cfg.port_range.clone()));
+    // The API runs on every controller. Only the leader reconciles.
+    let leadership = leader::spawn(client.clone(), cfg.controller_id.clone());
+    tokio::spawn(reconciler::run(
+        client.clone(),
+        cfg.port_range.clone(),
+        leadership,
+    ));
 
     let listener = match tokio::net::TcpListener::bind(cfg.listen_addr).await {
         Ok(l) => l,
