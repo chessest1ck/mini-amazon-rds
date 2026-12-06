@@ -6,7 +6,8 @@
 //! that stops answering is. A member counts as `Failed` once it has been unreachable on
 //! every pass for at least `FAIL_AFTER`, over at least `GRACE_PASSES` passes.
 //!
-//! Nothing here writes to etcd, and nothing acts on `Failed` yet; step 4 (failover) will.
+//! Nothing here writes to etcd. The reconciler passes the `Failed` members to the planner,
+//! which fails over when the primary is one of them.
 //! `classify` and `FailureTracker` are pure, in the same spirit as `plan.rs`.
 
 use std::collections::{HashMap, HashSet};
