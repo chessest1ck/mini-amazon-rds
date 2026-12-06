@@ -30,6 +30,7 @@ async fn main() {
         endpoints = ?cfg.etcd_endpoints,
         listen = %cfg.listen_addr,
         ports = ?cfg.port_range,
+        id = %cfg.controller_id,
         "starting controller"
     );
 
