@@ -30,6 +30,7 @@ Configuration (environment variables):
 | `MINIRDS_ETCD`   | `http://127.0.0.1:2379` | Comma-separated etcd endpoints                       |
 | `MINIRDS_LISTEN` | `127.0.0.1:8080`        | Address for the HTTP API                             |
 | `MINIRDS_PORT_RANGE` | `6500-6599`         | Writer ports handed out to clusters, both ends included |
+| `MINIRDS_CONTROLLER_ID` | hostname         | This controller's name in the leader election and the logs |
 | `RUST_LOG`       | `info`                  | Log filter, e.g. `RUST_LOG=debug`                    |
 
 ## Try it with curl
@@ -96,9 +97,9 @@ With fewer than `N + 1` live hosts, or no free port, nothing is placed and the c
 `creating`. A topology placed earlier without a port gets a port and its `primary` key on a
 later pass.
 
-**Known gap:** a port is only unique while one controller reconciles. Each transaction
-guards its own cluster's topology, so two controllers running at once could give the same
-port to two clusters. This needs leader election or a per-port claim key.
+A port is only unique while one controller reconciles. Leader election makes sure of that:
+only the leader reconciles, and every write is guarded by the leader's key (see Leader
+election).
 
 ## Phases
 
@@ -222,6 +223,36 @@ This step only observes. It logs one line per member and keeps the verdicts for 
 The direct check reaches Postgres by container name (for example `orders-0:5432`), so it
 only works when the controller runs on the `minirds` Docker network. With `cargo run` on a
 laptop every member will log `Unreachable` and then `Failed`; ignore that.
+
+## Leader election
+
+Compose runs two controllers, and only one may act at a time. Each controller campaigns on
+`/minirds/controller/leader` (`keys::LEADER`) with its own lease: a 5 s TTL, renewed every
+1.5 s, like the agent. The value is `MINIRDS_CONTROLLER_ID`. etcd makes the oldest campaigner
+the leader, and the others queue behind it.
+
+- **The API runs on every controller.** Only the leader runs reconcile passes. A follower
+  does no detection, planning or writing, and logs nothing from the loop.
+- **Losing the lease drops leadership at once.** If a renewal fails, times out, or the
+  election key is gone, the controller logs `lost leadership` and campaigns again.
+- **Every write is guarded.** `store::apply_plan` adds a check that the election key still
+  has the revision it was won at. A leader that was paused and lost its lease cannot write,
+  even before it notices. The write returns false, like a topology conflict.
+- **Failure streaks start empty on a new leader.** They are only in memory, so a takeover
+  delays a failure verdict by about 10 s.
+- **Takeover time.** When the leader dies, its key goes away after the 5 s TTL, so the other
+  controller leads about 5 s later.
+
+Test it (needs Docker, cargo, protoc and curl; uses its own etcd and ports 23791, 18091 and
+18092, and does not touch the compose stack):
+
+```sh
+bash crates/controller/leader-test.sh
+```
+
+It checks that only one controller becomes leader, that clusters created through either API
+are reconciled once, and that the other controller takes over when the leader's key is
+deleted, when the leader is killed, and when the leader is paused past its lease.
 
 ## Not in this step
 
