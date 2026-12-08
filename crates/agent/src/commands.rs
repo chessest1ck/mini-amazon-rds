@@ -100,12 +100,17 @@ pub async fn apply_step(
             // The controller only calls a member healthy once its status shows the
             // current epoch (replicas too), and fencing uses it to tell a freshly
             // promoted primary from a stale one.
-            let mut seen = epoch_seen.lock().unwrap();
-            let entry = seen.entry(cmd.instance.clone()).or_insert(0);
-            if cmd.epoch > *entry {
-                *entry = cmd.epoch;
-                info!(instance = %cmd.instance, epoch = cmd.epoch, role = %spec.role_env, "running");
-            }
+            {
+                let mut seen = epoch_seen.lock().unwrap();
+                let entry = seen.entry(cmd.instance.clone()).or_insert(0);
+                if cmd.epoch > *entry {
+                    *entry = cmd.epoch;
+                    info!(instance = %cmd.instance, epoch = cmd.epoch, role = %spec.role_env, "running");
+                }
+            } // the lock is released here, before we wait on Postgres below
+            // The container may have been running already (e.g. during a
+            // failover): make Postgres match the command too.
+            crate::roles::fix_role(cmd).await?;
         }
         Step::Stop => rt.stop(&cmd.instance).await?,
         Step::Destroy => {
