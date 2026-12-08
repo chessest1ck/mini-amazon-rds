@@ -39,6 +39,8 @@ pub struct Plan {
     pub changed: bool,
     /// What the failover step decided this pass, for the caller to log.
     pub failover: Option<FailoverEvent>,
+    /// A sync cluster with no standby left to wait for. For the caller to warn about.
+    pub no_standby: bool,
 }
 
 /// A replica chosen to become the primary.
@@ -82,6 +84,7 @@ pub fn plan(
     let mut delete_keys: Vec<String> = Vec::new();
     let mut cluster_removed = false;
     let mut failover = None;
+    let mut no_standby = false;
     // Members kept stopped: a stored Stop is written in the same transaction as the topology
     // change that retired the member, so it survives a restart of the controller.
     let mut retired = retired_members(commands, cluster);
@@ -132,7 +135,15 @@ pub fn plan(
         );
         // Recomputed every pass, so it follows the mode and the current primary, and fills
         // in topologies that were stored without it.
-        next.sync_names = sync_names(&next, spec.mode);
+        // After the failover step, so `retired` already holds an old primary that was just
+        // replaced: Postgres must not wait for a standby that is stopped.
+        next.sync_names = sync_names(&next, spec.mode, &retired);
+        // With nobody to wait for, sync mode stalls writes until a standby exists. The mode
+        // is left alone: acknowledging writes that no replica has would break the promise.
+        // Replacing members is not done yet.
+        no_standby = spec.mode == ReplicationMode::Sync
+            && !next.members.is_empty()
+            && next.sync_names.is_empty();
         for m in next.members.clone() {
             let action = run_action(&next, &m, spec.mode, &retired);
             planned.push(command(cluster, &m, next.epoch, action));
@@ -186,6 +197,7 @@ pub fn plan(
         delete_keys,
         changed,
         failover,
+        no_standby,
     }
 }
 
@@ -345,15 +357,20 @@ fn place(next: &mut Topology, cluster: &str, replicas: u32, live: &[HostInfo]) {
     next.epoch = 1;
 }
 
-/// The replicas a commit may wait for: every member except the primary in sync mode, and
-/// none in async mode. Postgres waits for any one of them.
-fn sync_names(next: &Topology, mode: ReplicationMode) -> Vec<InstanceId> {
+/// The replicas a commit may wait for: every member except the primary and the retired ones
+/// in sync mode, and none in async mode. Postgres waits for any one of them.
+fn sync_names(
+    next: &Topology,
+    mode: ReplicationMode,
+    retired: &HashSet<InstanceId>,
+) -> Vec<InstanceId> {
     if mode == ReplicationMode::Async {
         return Vec::new();
     }
     next.members
         .iter()
         .filter(|m| next.primary.as_deref() != Some(m.instance.as_str()))
+        .filter(|m| !retired.contains(&m.instance))
         .map(|m| m.instance.clone())
         .collect()
 }
@@ -1437,5 +1454,101 @@ mod tests {
         );
         assert_eq!(p.topology.phase, ClusterPhase::Deleting);
         assert_eq!(p.failover, None);
+    }
+
+    fn sync_spec_of(replicas: u32) -> ClusterSpec {
+        ClusterSpec {
+            mode: ReplicationMode::Sync,
+            ..spec(replicas, false)
+        }
+    }
+
+    #[test]
+    fn a_failover_that_just_started_drops_the_old_primary_from_sync_names() {
+        let sp = sync_spec_of(2);
+        let (topo, cmds) = available_with(&sp);
+        assert_eq!(topo.sync_names, ["orders-1", "orders-2"]);
+        let p = run_failover(
+            &sp,
+            &topo,
+            &replicas_at(100, 200),
+            &live3(),
+            &cmds,
+            &failed(&["orders-0"]),
+        );
+        assert_eq!(p.topology.primary.as_deref(), Some("orders-2"));
+        assert_eq!(p.topology.sync_names, ["orders-1"]);
+        assert!(!p.no_standby);
+    }
+
+    #[test]
+    fn sync_names_stay_without_the_retired_member_after_the_failover() {
+        let sp = sync_spec_of(2);
+        let (topo, cmds) = available_with(&sp);
+        let p = run_failover(
+            &sp,
+            &topo,
+            &replicas_at(100, 200),
+            &live3(),
+            &cmds,
+            &failed(&["orders-0"]),
+        );
+        let stored = stored_after(&cmds, &p);
+        let again = run_failover(
+            &sp,
+            &p.topology,
+            &replicas_at(100, 200),
+            &live3(),
+            &stored,
+            &failed(&["orders-0"]),
+        );
+        assert_eq!(again.topology.sync_names, ["orders-1"]);
+        assert!(!again.changed);
+    }
+
+    #[test]
+    fn sync_names_are_empty_when_no_standby_is_left() {
+        // One replica: after the failover only the new primary and the retired member remain.
+        let sp = sync_spec_of(1);
+        let first = super::plan(
+            &sp,
+            &fresh(),
+            &[],
+            &[host("h1"), host("h2")],
+            &[],
+            Some(6500),
+            &failed(&[]),
+        );
+        let mut topo = first.topology;
+        topo.phase = ClusterPhase::Available;
+        let statuses = vec![
+            report("orders-0", "h1", "primary", 1, 300, false),
+            report("orders-1", "h2", "replica", 1, 200, true),
+        ];
+        let p = run_failover(
+            &sp,
+            &topo,
+            &statuses,
+            &[host("h1"), host("h2")],
+            &first.commands,
+            &failed(&["orders-0"]),
+        );
+        assert!(p.topology.sync_names.is_empty());
+        assert!(p.no_standby, "the caller is told to warn");
+    }
+
+    #[test]
+    fn async_clusters_never_report_no_standby() {
+        let (topo, cmds) = available();
+        let p = run_failover(
+            &spec(2, false),
+            &topo,
+            &replicas_at(100, 200),
+            &live3(),
+            &cmds,
+            &failed(&["orders-0"]),
+        );
+        assert!(p.topology.sync_names.is_empty());
+        assert!(!p.no_standby);
     }
 }

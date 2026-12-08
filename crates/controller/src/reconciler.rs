@@ -265,6 +265,12 @@ async fn reconcile_all(
                 "failover: the primary failed but no replica can take over; trying again"
             );
         }
+        if plan.no_standby {
+            warn!(
+                cluster = %id,
+                "sync cluster has no standby; writes will wait"
+            );
+        }
         if !plan.changed {
             continue;
         }
