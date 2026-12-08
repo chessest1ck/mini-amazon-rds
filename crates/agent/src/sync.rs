@@ -10,9 +10,21 @@
 //! The agent keeps that setting on each local primary in line with the
 //! controller's command (async or sync) and the cluster's members.
 
-use common::{AgentCommand, CommandAction, InstanceId, Role, Topology};
+use std::collections::HashMap;
+use std::time::Duration;
 
+use anyhow::Result;
+use common::pg;
+use common::{AgentCommand, CommandAction, HostId, InstanceId, Role, Topology, instance_addr, keys};
+use etcd_client::Client;
+use tracing::{info, warn};
+
+use crate::commands::list_commands;
 use crate::pgconf::sync_standby_names;
+use crate::runtime::Runtime;
+
+/// How often we check each local primary's setting.
+pub const CHECK_EVERY: Duration = Duration::from_secs(2);
 
 /// Which replicas the primary `me` may wait for.
 /// The topology's `sync_names` wins when the controller fills it in;
@@ -37,6 +49,49 @@ pub fn desired_sync_setting(cmd: &AgentCommand, topo: &Topology) -> Option<Strin
         return None;
     }
     Some(sync_standby_names(*mode, &sync_targets(topo, &cmd.instance)))
+}
+
+/// Check every 2 s, forever. A failed round is logged and retried next time.
+pub async fn run_sync_loop(mut client: Client, rt: Runtime, host: HostId) {
+    let mut tick = tokio::time::interval(CHECK_EVERY);
+    loop {
+        tick.tick().await;
+        if let Err(e) = sync_once(&mut client, &rt, &host).await {
+            warn!(%host, error = %e, "sync check failed");
+        }
+    }
+}
+
+/// One round: for every running local instance the controller wants as a
+/// primary, make its synchronous_standby_names match what it should be.
+async fn sync_once(client: &mut Client, rt: &Runtime, host: &HostId) -> Result<()> {
+    let running: HashMap<InstanceId, bool> = rt.list_local(host).await?.into_iter().collect();
+    for cmd in list_commands(client, host).await? {
+        if running.get(&cmd.instance) != Some(&true) {
+            continue; // not started yet, or stopped: nothing to set
+        }
+        // One bad instance must not stop us from checking the others.
+        if let Err(e) = sync_instance(client, &cmd).await {
+            warn!(instance = %cmd.instance, error = %e, "could not update sync setting");
+        }
+    }
+    Ok(())
+}
+
+/// Read the topology, work out the setting, and change it only if it differs.
+async fn sync_instance(client: &mut Client, cmd: &AgentCommand) -> Result<()> {
+    let resp = client.get(keys::topology(&cmd.cluster), None).await?;
+    let Some(kv) = resp.kvs().first() else { return Ok(()) }; // cluster deleted
+    let topo: Topology = serde_json::from_slice(kv.value())?;
+    let Some(want) = desired_sync_setting(cmd, &topo) else { return Ok(()) };
+
+    let c = pg::connect(&instance_addr(&cmd.instance)).await?;
+    let have: String = c.query_one("SHOW synchronous_standby_names", &[]).await?.get(0);
+    if have != want {
+        pg::set_conf_and_reload(&c, "synchronous_standby_names", &want).await?;
+        info!(instance = %cmd.instance, from = %have, to = %want, "sync setting updated");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
