@@ -22,6 +22,7 @@ use tracing::{info, warn};
 use crate::detect::{self, FailureTracker, MemberReport, PgProbe};
 use crate::leader::Leadership;
 use crate::plan::{FailoverEvent, ReplaceEvent, ReplaceReason};
+use crate::replace::ReplaceTracker;
 use crate::stuck::{self, FailoverClock};
 use crate::{plan, store};
 
@@ -39,6 +40,7 @@ pub async fn run(
     port_range: RangeInclusive<u16>,
     mut leader: watch::Receiver<Option<Leadership>>,
     failover_warn_after: Duration,
+    replace_after: Duration,
 ) {
     let mut tick = tokio::time::interval(TICK);
     // After a slow pass, wait a full tick again instead of running the missed ones at once.
@@ -50,6 +52,9 @@ pub async fn run(
     let mut health: HashMap<ClusterId, Vec<MemberReport>> = HashMap::new();
     // How long each cluster has been failing over, to warn about a stuck one.
     let mut clock = FailoverClock::new(failover_warn_after);
+    // How long each member's host has been gone or its database failed. A new leader starts
+    // these again, which only delays a replacement.
+    let mut replacer = ReplaceTracker::new(replace_after);
 
     loop {
         if watch.is_none() {
@@ -89,6 +94,7 @@ pub async fn run(
             health.clear();
             // Also reset, so a new leader counts a failover's wait from its own first pass.
             clock = FailoverClock::new(failover_warn_after);
+            replacer = ReplaceTracker::new(replace_after);
             continue;
         };
         reconcile_all(
@@ -99,6 +105,7 @@ pub async fn run(
             &mut tracker,
             &mut health,
             &mut clock,
+            &mut replacer,
         )
         .await;
     }
@@ -145,6 +152,8 @@ async fn open_watch(client: &Client) -> Option<WatchStream> {
     }
 }
 
+// The pass's in-memory state is passed in piece by piece, as the tests and the loop own it.
+#[allow(clippy::too_many_arguments)]
 async fn reconcile_all(
     client: &Client,
     port_range: &RangeInclusive<u16>,
@@ -153,6 +162,7 @@ async fn reconcile_all(
     tracker: &mut FailureTracker,
     health: &mut HashMap<ClusterId, Vec<MemberReport>>,
     clock: &mut FailoverClock,
+    replacer: &mut ReplaceTracker,
 ) {
     health.clear();
     let mut failing: HashSet<ClusterId> = HashSet::new();
@@ -231,6 +241,7 @@ async fn reconcile_all(
         // not up yet, and a deleting cluster is being stopped on purpose. It also runs while
         // failing over, because the new primary can fail before it is confirmed.
         let mut failed: HashSet<InstanceId> = HashSet::new();
+        let mut replaceable: HashSet<InstanceId> = HashSet::new();
         let running = matches!(
             topo.phase,
             ClusterPhase::Available | ClusterPhase::FailingOver
@@ -256,6 +267,7 @@ async fn reconcile_all(
                     .filter(|r| r.health == MemberHealth::Failed)
                     .map(|r| r.instance.clone()),
             );
+            replaceable = replacer.observe(Instant::now(), &topo.members, &live_ids, &reports);
             health.insert(id.clone(), reports);
         }
 
@@ -280,7 +292,6 @@ async fn reconcile_all(
             );
         }
 
-        let replaceable: HashSet<InstanceId> = HashSet::new();
         let free_port = plan::lowest_free_port(port_range, &used_ports);
         if free_port.is_none() && topo.writer_port == 0 && !rec.spec.deleting {
             warn!(cluster = %id, range = ?port_range, "reconcile: no free writer port");
@@ -343,6 +354,7 @@ async fn reconcile_all(
     }
     // Drop streaks for instances that are gone or no longer watched.
     tracker.retain(&watched);
+    replacer.retain(&watched);
     clock.retain(&failing);
 }
 
