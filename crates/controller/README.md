@@ -3,8 +3,8 @@
 The controller decides what the cluster should look like. Agents act on Postgres.
 etcd stores everything. The controller serves the cluster HTTP API and runs a
 reconciler. The reconciler places instances on hosts, tells agents what to run through
-commands, moves clusters through their phases, and removes deleted clusters. It does not
-fail over yet.
+commands, moves clusters through their phases, and removes deleted clusters. It also fails over
+when a primary has failed, but the agent cannot yet carry out the promotion.
 
 ## Run it
 
@@ -216,9 +216,9 @@ been `Unreachable` on every pass for at least `FAIL_AFTER` (9 s) and over at lea
 `AgentLost` never count toward failure. The streak is kept in memory, so a controller restart
 only delays a verdict.
 
-This step only observes. It logs one line per member and keeps the verdicts for failover
-(step 4), which will act on `Failed`. It writes nothing to etcd. Clusters that are
-`creating` or being deleted are skipped.
+Detection logs one line per member and writes nothing to etcd. The reconciler gives the
+`Failed` members to the planner, which fails over (see Failover). It runs for `available` and
+`failing_over` clusters, and skips clusters that are `creating` or being deleted.
 
 The direct check reaches Postgres by container name (for example `orders-0:5432`), so it
 only works when the controller runs on the `minirds` Docker network. With `cargo run` on a
@@ -254,6 +254,58 @@ It checks that only one controller becomes leader, that clusters created through
 are reconciled once, and that the other controller takes over when the leader's key is
 deleted, when the leader is killed, and when the leader is paused past its lease.
 
+## Failover
+
+**Trigger.** The primary of an `available` cluster is `Failed` (see Failure detection). A
+failed replica, or a failed primary in a cluster that is `creating` or being deleted, does
+nothing. The decision is a pure step in `plan::plan`, and the progress is kept in the
+topology. The topology revision check is the lock. Any leader can resume a failover.
+
+**Phases.**
+
+1. **Start.** The controller picks a candidate: a replica that is not retired or failed, is on
+   a live host, reports role `replica` with a reachable database, and has seen the current
+   epoch. It takes the largest `receive_lsn`, and ties go to the lowest ordinal (`x-2` before
+   `x-10`). In sync mode, a replica in `sync_names` beats one outside it. If none is in it, the
+   best replica is still used and a warning says acknowledged writes may be lost. With no
+   candidate, nothing changes and a warning is logged each pass.
+   It then writes `phase: failing_over`, `epoch + 1` and the candidate as `primary`. It does
+   **not** write `/primary` yet.
+2. **`failing_over`.** All commands carry the new epoch. The candidate gets `Run` as primary,
+   every other member gets `Run` as a replica of the candidate, and the old primary gets
+   `Stop`. It stays a member and stays stopped, so it cannot come back as a second primary.
+   A stored `Stop` is what marks a retired member.
+3. **Done.** When the candidate's status shows role `primary`, a reachable database and the
+   new epoch, on a live host, the phase goes back to `available` and `/primary` is written in
+   the same transaction. `/primary` only moves once the promotion is confirmed.
+
+If the candidate fails before it is confirmed, the controller retires it and chooses another
+at `epoch + 1`. With no other candidate it stays in `failing_over` and warns each pass. A
+cluster being deleted always follows the delete path.
+
+**Does not do yet.**
+- Carry out the promotion. That is the agent's job: today a `Run` as primary for a running
+  replica is not carried out. The tests use fake statuses.
+- Make the proxy follow `/primary`.
+- Rejoin the old primary, replace dead members, run `pg_rewind`, create replication slots on
+  the new primary, or keep a failover lock and workflow records.
+- Fix `sync_names` after a failover. It is still computed from the members, so it still lists
+  the stopped old primary.
+
+Test it (needs Docker, cargo, protoc and curl; uses its own etcd and ports 23792 and 18093,
+and does not touch the compose stack):
+
+```sh
+bash crates/controller/failover-test.sh
+```
+
+It uses fake hosts on leases and fake statuses rewritten every second, with no Postgres. The
+primary reports `db_reachable: false`. It checks that the cluster becomes available, that
+after about 10 to 20 s the topology is at epoch 2, `failing_over`, with the replica that has
+the most WAL as primary, that `/primary` still names the old primary and the commands are as
+above, and that once the candidate reports role `primary` at epoch 2 the phase is `available`
+and `/primary` names the candidate.
+
 ## Not in this step
 
-Failover, restore, rebuild, workflows, and the proxy's writer endpoint.
+Restore, rebuild, workflows, and the proxy's writer endpoint.

@@ -21,6 +21,7 @@ use tracing::{info, warn};
 
 use crate::detect::{self, FailureTracker, MemberReport, PgProbe};
 use crate::leader::Leadership;
+use crate::plan::FailoverEvent;
 use crate::{plan, store};
 
 const TICK: Duration = Duration::from_secs(5);
@@ -218,9 +219,14 @@ async fn reconcile_all(
         };
 
         // Failure detection. Only for a running cluster: members of a Creating cluster are
-        // not up yet, and a deleting cluster is being stopped on purpose. Observe only; nothing
-        // acts on the result yet.
-        if topo.phase == ClusterPhase::Available && !rec.spec.deleting {
+        // not up yet, and a deleting cluster is being stopped on purpose. It also runs while
+        // failing over, because the new primary can fail before it is confirmed.
+        let mut failed: HashSet<InstanceId> = HashSet::new();
+        let running = matches!(
+            topo.phase,
+            ClusterPhase::Available | ClusterPhase::FailingOver
+        );
+        if running && !rec.spec.deleting {
             let reports = detect::assess(
                 probe,
                 tracker,
@@ -235,7 +241,12 @@ async fn reconcile_all(
                 watched.insert(r.instance.clone());
                 log_health(&id, r);
             }
-            // TODO(step4): failover reads `health` and acts on `MemberHealth::Failed`.
+            failed.extend(
+                reports
+                    .iter()
+                    .filter(|r| r.health == MemberHealth::Failed)
+                    .map(|r| r.instance.clone()),
+            );
             health.insert(id.clone(), reports);
         }
 
@@ -243,7 +254,17 @@ async fn reconcile_all(
         if free_port.is_none() && topo.writer_port == 0 && !rec.spec.deleting {
             warn!(cluster = %id, range = ?port_range, "reconcile: no free writer port");
         }
-        let plan = plan::plan(&rec.spec, &topo, &statuses, &live, &commands, free_port);
+        let plan = plan::plan(
+            &rec.spec, &topo, &statuses, &live, &commands, free_port, &failed,
+        );
+        // With no candidate nothing changes, so say so on every pass until one appears.
+        if let Some(FailoverEvent::NoCandidate { primary }) = &plan.failover {
+            warn!(
+                cluster = %id,
+                %primary,
+                "failover: the primary failed but no replica can take over; trying again"
+            );
+        }
         if !plan.changed {
             continue;
         }
@@ -260,6 +281,7 @@ async fn reconcile_all(
                     deletes = plan.delete_keys.len(),
                     "reconcile: applied plan"
                 );
+                log_failover(&id, plan.failover.as_ref());
             }
             // The topology changed after we read it, or we are no longer the leader. The
             // next tick plans again from fresh data, or does nothing if we are a follower.
@@ -272,6 +294,37 @@ async fn reconcile_all(
     }
     // Drop streaks for instances that are gone or no longer watched.
     tracker.retain(&watched);
+}
+
+/// Log a failover decision once it has been written.
+fn log_failover(cluster: &str, event: Option<&FailoverEvent>) {
+    match event {
+        Some(FailoverEvent::Started(p)) | Some(FailoverEvent::Switched(p)) => {
+            let what = match event {
+                Some(FailoverEvent::Switched(_)) => "failover: candidate failed, chose another",
+                _ => "failover: started",
+            };
+            info!(
+                cluster,
+                old_primary = %p.from,
+                candidate = %p.to,
+                receive_lsn = p.receive_lsn,
+                epoch = p.epoch,
+                "{what}"
+            );
+            if p.sync_fallback {
+                warn!(
+                    cluster,
+                    candidate = %p.to,
+                    "failover: no replica in sync_names could be used; acknowledged writes may be lost"
+                );
+            }
+        }
+        Some(FailoverEvent::Completed { primary }) => {
+            info!(cluster, %primary, "failover: completed, the new primary is running");
+        }
+        Some(FailoverEvent::NoCandidate { .. }) | None => {}
+    }
 }
 
 fn log_health(cluster: &str, r: &MemberReport) {
