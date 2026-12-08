@@ -32,6 +32,7 @@ Configuration (environment variables):
 | `MINIRDS_PORT_RANGE` | `6500-6599`         | Writer ports handed out to clusters, both ends included |
 | `MINIRDS_CONTROLLER_ID` | hostname         | This controller's name in the leader election and the logs |
 | `MINIRDS_FAILOVER_WARN_AFTER` | `60`       | Seconds in `failing_over` before the controller warns (see Failover) |
+| `MINIRDS_REPLACE_AFTER` | `300`            | Seconds a member's host must be gone, or its database failed, before it is replaced (see Replacing members) |
 | `RUST_LOG`       | `info`                  | Log filter, e.g. `RUST_LOG=debug`                    |
 
 ## Try it with curl
@@ -131,7 +132,9 @@ The action is nested under `action`. Its own tag is `action`. The primary's `Run
 for example `{"action":"stop"}`.
 
 When a cluster is deleting, every member gets a `Stop` command, including a member on a
-host that is not live. A command for an instance that is no longer a member is deleted.
+host that is not live. A command for an instance that is no longer a member is deleted,
+except a `Destroy` for a member that was replaced, which stays until the instance's status key
+is gone (see Replacing members).
 
 ## Deletion
 
@@ -303,17 +306,14 @@ kept in memory, so a new leader starts it again.
 **`sync_names` after a failover.** In sync mode it lists the members that are not the primary
 and not retired, so the stopped old primary is not in it. If that leaves no standby, it stays
 empty, the mode is not changed, and the controller warns on every pass that the cluster has no
-standby and writes will wait. Writes stay stalled until a standby exists, which needs
-replacement members. The agent reads an empty `sync_names` as "every other member" (see
+standby and writes will wait. Writes stay stalled until a standby exists, which the
+replacement of members brings back (see Replacing members). The agent reads an empty `sync_names` as "every other member" (see
 `sync_targets` in the agent), so it may still wait for the stopped member.
 
 **Does not do yet.**
-- Carry out the promotion. That is the agent's job: today a `Run` as primary for a running
-  replica is not carried out. The tests use fake statuses.
 - Make the proxy follow `/primary`.
-- Rejoin the old primary, replace dead members, run `pg_rewind`, create replication slots on
-  the new primary, or keep a failover lock and workflow records.
-- Replace members, so a sync cluster that lost its standby cannot accept writes again.
+- Run `pg_rewind`, create replication slots on the new primary, or keep a failover lock and
+  workflow records. The old primary is not rejoined: it is replaced (see Replacing members).
 
 Test it (needs Docker, cargo, protoc and curl; uses its own etcd and ports 23792 and 18093,
 and does not touch the compose stack):
@@ -328,6 +328,67 @@ after about 10 to 20 s the topology is at epoch 2, `failing_over`, with the repl
 the most WAL as primary, that `/primary` still names the old primary and the commands are as
 above, and that once the candidate reports role `primary` at epoch 2 the phase is `available`
 and `/primary` names the candidate.
+
+## Replacing members
+
+**Rebuild, do not rejoin.** A retired or dead member is never brought back. It leaves
+`members`, its data is destroyed, and a new instance with a new ordinal takes its place on a
+live host. The old name is never reused (`next_ordinal` only goes up), so an old volume cannot
+come back as a replica by accident, and no `pg_rewind` is needed. The state is the topology and
+the stored commands, and the topology revision check is the lock.
+
+**Replaceable.** A member is replaceable when the cluster is `available` (not creating, failing
+over or deleting), it is not the primary, and one of these holds:
+
+- **Retired.** It has a stored `Stop`: the old primary after a failover, or a candidate that
+  failed. It is replaced at once, because it is stopped on purpose.
+- **Dead host.** Its host has had no live `/minirds/hosts/{h}` key for `MINIRDS_REPLACE_AFTER`
+  seconds (default 300).
+- **Failed database.** Detection has said `Failed` for `MINIRDS_REPLACE_AFTER` seconds. A
+  member that this controller has not seen healthy needs 10 minutes as a member first, because
+  a new replica has no database while it copies its data.
+
+The clocks are in memory (`replace.rs`), so a new leader starts them again, which only delays a
+replacement. The primary is never replaced.
+
+**The step.** In `plan::plan`, at most one member per pass, lowest ordinal first (`x-2` before
+`x-10`), and none in a pass that starts or confirms a failover. For the chosen member `old`:
+
+1. The new member is `{cluster}-{next_ordinal}` on the first sorted live host that holds no other
+   member. `old`'s own host counts as free, so a retired member on a live host can be replaced on
+   the same host, because the new instance has another name and volume. With no such host
+   nothing changes and the controller warns on every pass: `no host to replace old`. If the
+   lowest member has no host but a later one does, the later one is replaced.
+2. `old` leaves `members`, and `next_ordinal` goes up by one. The epoch and `primary` do not
+   change, because this is not a failover. `/primary` is not written.
+3. The new member gets `Run` as a replica of the primary at the current epoch. `old` gets
+   `Destroy` at the current epoch under its own host's command key, replacing its stored `Stop`
+   or `Run`. `sync_names` is recomputed from the new members.
+
+**The `Destroy` stays.** A stored command for an instance that is not a member is deleted, except
+a `Destroy` while the instance still has a status key. The agent deletes the status key when it
+has removed the instance, so the controller deletes the `Destroy` after that. For a host that is
+down, the `Destroy` stays and runs when the host comes back. A removed member that is waiting for
+its `Destroy` counts nowhere: not in detection, `sync_names` or the choice of a host.
+
+**Needs from the agent.** The new member only becomes healthy when the agent starts a replica from an
+empty volume (it does: the Postgres entrypoint runs `pg_basebackup`). Dropping the replication
+slot of a removed replica on the primary is not done by the agent yet, so the slot of a removed
+member stays on the primary and holds WAL back, up to `max_slot_wal_keep_size`.
+
+Test it (needs Docker, cargo, protoc and curl; uses its own etcd and ports 23794 and 18096, and
+does not touch the compose stack):
+
+```sh
+bash crates/controller/replace-test.sh
+```
+
+It runs the controller with `MINIRDS_REPLACE_AFTER=10`, four fake hosts and fake statuses, with no
+Postgres. It checks that the cluster becomes available with three members, that after one
+replica's host lease is revoked the topology gets a new member `orders-3` on the spare host while
+the old one leaves `members` and its host's command key holds `Destroy`, that the `Destroy` is
+deleted once the old instance's status key is gone, and that after a failover the retired old
+primary is replaced and the cluster is back to three members with `/primary` on the new primary.
 
 ## Not in this step
 
