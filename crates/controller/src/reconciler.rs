@@ -21,7 +21,7 @@ use tracing::{info, warn};
 
 use crate::detect::{self, FailureTracker, MemberReport, PgProbe};
 use crate::leader::Leadership;
-use crate::plan::FailoverEvent;
+use crate::plan::{FailoverEvent, ReplaceEvent, ReplaceReason};
 use crate::stuck::{self, FailoverClock};
 use crate::{plan, store};
 
@@ -280,12 +280,20 @@ async fn reconcile_all(
             );
         }
 
+        let replaceable: HashSet<InstanceId> = HashSet::new();
         let free_port = plan::lowest_free_port(port_range, &used_ports);
         if free_port.is_none() && topo.writer_port == 0 && !rec.spec.deleting {
             warn!(cluster = %id, range = ?port_range, "reconcile: no free writer port");
         }
         let plan = plan::plan(
-            &rec.spec, &topo, &statuses, &live, &commands, free_port, &failed,
+            &rec.spec,
+            &topo,
+            &statuses,
+            &live,
+            &commands,
+            free_port,
+            &failed,
+            &replaceable,
         );
         // With no candidate nothing changes, so say so on every pass until one appears.
         if let Some(FailoverEvent::NoCandidate { primary }) = &plan.failover {
@@ -294,6 +302,10 @@ async fn reconcile_all(
                 %primary,
                 "failover: the primary failed but no replica can take over; trying again"
             );
+        }
+        // Nothing changes without a free host, so say so on every pass until one appears.
+        if let Some(ReplaceEvent::NoHost { old }) = &plan.replace {
+            warn!(cluster = %id, %old, "replace: no host to replace {old}");
         }
         if plan.no_standby {
             warn!(
@@ -318,6 +330,7 @@ async fn reconcile_all(
                     "reconcile: applied plan"
                 );
                 log_failover(&id, plan.failover.as_ref());
+                log_replace(&id, plan.replace.as_ref());
             }
             // The topology changed after we read it, or we are no longer the leader. The
             // next tick plans again from fresh data, or does nothing if we are a follower.
@@ -361,6 +374,24 @@ fn log_failover(cluster: &str, event: Option<&FailoverEvent>) {
             info!(cluster, %primary, "failover: completed, the new primary is running");
         }
         Some(FailoverEvent::NoCandidate { .. }) | None => {}
+    }
+}
+
+/// Log a replacement once it has been written.
+fn log_replace(cluster: &str, event: Option<&ReplaceEvent>) {
+    if let Some(ReplaceEvent::Replaced {
+        old,
+        new,
+        host,
+        reason,
+        ..
+    }) = event
+    {
+        let why = match reason {
+            ReplaceReason::Retired => "it was retired",
+            ReplaceReason::Unhealthy => "its host or database has been gone too long",
+        };
+        info!(cluster, %old, %new, %host, why, "replace: replacing a member; the old one is destroyed");
     }
 }
 

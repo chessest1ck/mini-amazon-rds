@@ -3,14 +3,19 @@
 //! reconciler applies the result.
 //!
 //! Inputs for one cluster: its spec, its topology, its statuses, the live hosts, the
-//! stored commands, a writer port that no cluster uses yet, and the members that failure
-//! detection has judged `Failed`. Callers pass statuses for this cluster only. Commands may
+//! stored commands, a writer port that no cluster uses yet, the members that failure
+//! detection has judged `Failed`, and the members that have been gone long enough to replace. Callers pass statuses for this cluster only. Commands may
 //! include other clusters; only commands whose `cluster` is this cluster are looked at.
 //!
 //! Failover lives here too, as a pure step. The saved progress is the topology itself:
 //! `phase = FailingOver`, the new epoch and the new primary. Any leader can resume from it.
 //! A stored `Stop` command is the record of a member that was retired (the old primary, or a
-//! candidate that failed); it stays stopped until it is rebuilt, which is not done yet.
+//! candidate that failed); it stays stopped until it is replaced.
+//!
+//! Replacing a member is a pure step too. Nothing is rejoined: the old member leaves `members`
+//! and gets a `Destroy`, and a new instance with a new ordinal takes its place on a free live
+//! host. The `Destroy` stays stored until the instance's status key is gone, which is how the
+//! agent says it has removed the instance.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -41,6 +46,32 @@ pub struct Plan {
     pub failover: Option<FailoverEvent>,
     /// A sync cluster with no standby left to wait for. For the caller to warn about.
     pub no_standby: bool,
+    /// What the replacement step decided this pass, for the caller to log.
+    pub replace: Option<ReplaceEvent>,
+}
+
+/// Why a member is being replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplaceReason {
+    /// It has a stored `Stop`: the old primary, or a candidate that failed.
+    Retired,
+    /// Its host has been gone, or its database failed, for the replace-after time.
+    Unhealthy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplaceEvent {
+    /// `old` is out of the cluster and `new` takes its place on `host`.
+    Replaced {
+        old: InstanceId,
+        /// Where `old` runs, and so where its `Destroy` is stored.
+        old_host: String,
+        new: InstanceId,
+        host: String,
+        reason: ReplaceReason,
+    },
+    /// `old` should be replaced but no live host is free. Nothing was changed.
+    NoHost { old: InstanceId },
 }
 
 /// A replica chosen to become the primary.
@@ -68,6 +99,8 @@ pub enum FailoverEvent {
     NoCandidate { primary: InstanceId },
 }
 
+// One input per kind of stored or observed fact, so the callers and tests stay plain.
+#[allow(clippy::too_many_arguments)]
 pub fn plan(
     spec: &ClusterSpec,
     topo: &Topology,
@@ -76,6 +109,7 @@ pub fn plan(
     commands: &[(String, AgentCommand)],
     free_port: Option<u16>,
     failed: &HashSet<InstanceId>,
+    replaceable: &HashSet<InstanceId>,
 ) -> Plan {
     let cluster = spec.id.as_str();
     let live_hosts: HashSet<&str> = live.iter().map(|h| h.host.as_str()).collect();
@@ -85,6 +119,7 @@ pub fn plan(
     let mut cluster_removed = false;
     let mut failover = None;
     let mut no_standby = false;
+    let mut replace = None;
     // Members kept stopped: a stored Stop is written in the same transaction as the topology
     // change that retired the member, so it survives a restart of the controller.
     let mut retired = retired_members(commands, cluster);
@@ -133,6 +168,17 @@ pub fn plan(
             failed,
             &mut retired,
         );
+        // One replacement per pass, and none in a pass that starts or confirms a failover.
+        if topo.phase == ClusterPhase::Available && next.phase == ClusterPhase::Available {
+            replace = replace_step(cluster, &mut next, &live_hosts, live, &retired, replaceable);
+            if let Some(ReplaceEvent::Replaced { old, old_host, .. }) = &replace {
+                let old = Member {
+                    instance: old.clone(),
+                    host: old_host.clone(),
+                };
+                planned.push(command(cluster, &old, next.epoch, CommandAction::Destroy));
+            }
+        }
         // Recomputed every pass, so it follows the mode and the current primary, and fills
         // in topologies that were stored without it.
         // After the failover step, so `retired` already holds an old primary that was just
@@ -140,7 +186,6 @@ pub fn plan(
         next.sync_names = sync_names(&next, spec.mode, &retired);
         // With nobody to wait for, sync mode stalls writes until a standby exists. The mode
         // is left alone: acknowledging writes that no replica has would break the promise.
-        // Replacing members is not done yet.
         no_standby = spec.mode == ReplicationMode::Sync
             && !next.members.is_empty()
             && next.sync_names.is_empty();
@@ -160,12 +205,19 @@ pub fn plan(
         }
     }
 
-    // A stored command for this cluster that does not belong to a member is stale.
-    // Skipped when the cluster is removed, because every command is already in delete_keys.
+    // A stored command for this cluster that does not belong to a member is stale, except a
+    // `Destroy` whose instance still has a status key: the agent deletes that key when it has
+    // removed the instance, so until then the `Destroy` must stay. For a host that is down it
+    // stays until the host comes back. Skipped when the cluster is removed, because every
+    // command is already in delete_keys.
     if !cluster_removed {
         for (key, cmd) in commands.iter().filter(|(_, c)| c.cluster == cluster) {
             let is_member = next.members.iter().any(|m| m.instance == cmd.instance);
-            if !is_member {
+            let being_destroyed = cmd.action == CommandAction::Destroy
+                && statuses.iter().any(|s| s.instance == cmd.instance);
+            // A command planned in this pass under the same key replaces the stored one.
+            let rewritten = planned.iter().any(|(k, _)| k == key);
+            if !is_member && !being_destroyed && !rewritten {
                 delete_keys.push(key.clone());
             }
         }
@@ -198,6 +250,7 @@ pub fn plan(
         changed,
         failover,
         no_standby,
+        replace,
     }
 }
 
@@ -315,6 +368,69 @@ fn choose_candidate(
         sync_fallback: false,
     };
     Some((promotion, sync && !in_sync(m)))
+}
+
+/// Replace one member that is gone, if there is one: the lowest ordinal among the retired
+/// members and the `replaceable` ones, never the primary. The new member takes the first sorted
+/// live host that holds no other member (the old one's host is free once it is removed, so a
+/// retired member on a live host can be replaced on that same host: the new instance has another
+/// name and another volume). With no such host nothing changes. Epoch and primary stay as they
+/// are, because this is not a failover.
+///
+fn replace_step(
+    cluster: &str,
+    next: &mut Topology,
+    live_hosts: &HashSet<&str>,
+    live: &[HostInfo],
+    retired: &HashSet<InstanceId>,
+    replaceable: &HashSet<InstanceId>,
+) -> Option<ReplaceEvent> {
+    let primary = next.primary.as_deref()?;
+    let mut gone: Vec<&Member> = next
+        .members
+        .iter()
+        .filter(|m| m.instance != primary)
+        .filter(|m| retired.contains(&m.instance) || replaceable.contains(&m.instance))
+        .collect();
+    gone.sort_by_key(|m| ordinal(&m.instance));
+    let first = gone.first()?.instance.clone();
+
+    let mut hosts: Vec<&str> = live.iter().map(|h| h.host.as_str()).collect();
+    hosts.sort_unstable();
+    hosts.dedup();
+    // The first one that has a host: a member on a dead host frees nothing, so the next
+    // one may be the only one that can be replaced.
+    for old in gone {
+        let free = hosts.iter().find(|h| {
+            live_hosts.contains(**h)
+                && !next
+                    .members
+                    .iter()
+                    .any(|m| m.instance != old.instance && m.host == **h)
+        });
+        let Some(&host) = free else { continue };
+        let old = old.clone();
+        let new = Member {
+            instance: instance_id(cluster, next.next_ordinal),
+            host: host.to_string(),
+        };
+        let reason = if retired.contains(&old.instance) {
+            ReplaceReason::Retired
+        } else {
+            ReplaceReason::Unhealthy
+        };
+        next.next_ordinal += 1;
+        next.members.retain(|m| m.instance != old.instance);
+        next.members.push(new.clone());
+        return Some(ReplaceEvent::Replaced {
+            old: old.instance,
+            old_host: old.host,
+            new: new.instance,
+            host: new.host,
+            reason,
+        });
+    }
+    Some(ReplaceEvent::NoHost { old: first })
 }
 
 /// The number after the last `-` in an instance id. Compared as a number, so `x-2` comes
@@ -471,6 +587,7 @@ mod tests {
             live,
             commands,
             Some(6500),
+            &HashSet::new(),
             &HashSet::new(),
         )
     }
@@ -667,6 +784,7 @@ mod tests {
             &[],
             None,
             &HashSet::new(),
+            &HashSet::new(),
         );
         assert_eq!(p.topology, fresh());
         assert!(p.commands.is_empty());
@@ -686,6 +804,7 @@ mod tests {
             &first.commands,
             Some(6501),
             &HashSet::new(),
+            &HashSet::new(),
         );
         assert_eq!(p.topology.writer_port, 6500);
         assert!(!p.changed);
@@ -704,6 +823,7 @@ mod tests {
             &live,
             &first.commands,
             Some(6507),
+            &HashSet::new(),
             &HashSet::new(),
         );
         assert_eq!(p.topology.writer_port, 6507);
@@ -725,6 +845,7 @@ mod tests {
             &live,
             &first.commands,
             None,
+            &HashSet::new(),
             &HashSet::new(),
         );
         assert_eq!(p.topology.phase, ClusterPhase::Creating);
@@ -994,7 +1115,16 @@ mod tests {
 
     /// The stored state of an available cluster, with its commands.
     fn available_with(spec: &ClusterSpec) -> (Topology, Vec<(String, AgentCommand)>) {
-        let first = super::plan(spec, &fresh(), &[], &live3(), &[], Some(6500), &failed(&[]));
+        let first = super::plan(
+            spec,
+            &fresh(),
+            &[],
+            &live3(),
+            &[],
+            Some(6500),
+            &failed(&[]),
+            &HashSet::new(),
+        );
         let mut topo = first.topology;
         topo.phase = ClusterPhase::Available;
         (topo, first.commands)
@@ -1012,7 +1142,16 @@ mod tests {
         commands: &[(String, AgentCommand)],
         failed: &HashSet<InstanceId>,
     ) -> Plan {
-        super::plan(spec, topo, statuses, live, commands, Some(6500), failed)
+        super::plan(
+            spec,
+            topo,
+            statuses,
+            live,
+            commands,
+            Some(6500),
+            failed,
+            &HashSet::new(),
+        )
     }
 
     /// What etcd holds after a plan is applied: its commands replace the stored ones.
@@ -1303,11 +1442,13 @@ mod tests {
                 primary: "orders-2".into()
             })
         );
-        // The old primary stays stopped, and nothing else changes.
+        // The old primary stays stopped in this pass: a failover pass replaces nothing.
         assert_eq!(action_of(&done.commands, "orders-0"), CommandAction::Stop);
+        assert_eq!(done.replace, None);
 
+        // The next pass replaces it, and the pass after that has nothing left to do.
         let stored = stored_after(&stored, &done);
-        let again = run_failover(
+        let next = run_failover(
             &spec(2, false),
             &done.topology,
             &statuses,
@@ -1315,7 +1456,18 @@ mod tests {
             &stored,
             &failed(&["orders-0"]),
         );
-        assert!(!again.changed, "idempotent once completed");
+        assert!(matches!(next.replace, Some(ReplaceEvent::Replaced { .. })));
+        assert_eq!(next.primary_put, None);
+        let stored = stored_after(&stored, &next);
+        let again = run_failover(
+            &spec(2, false),
+            &next.topology,
+            &statuses,
+            &live3(),
+            &stored,
+            &failed(&["orders-0"]),
+        );
+        assert!(!again.changed, "idempotent once completed and replaced");
         assert_eq!(again.primary_put, None);
     }
 
@@ -1518,6 +1670,7 @@ mod tests {
             &[],
             Some(6500),
             &failed(&[]),
+            &HashSet::new(),
         );
         let mut topo = first.topology;
         topo.phase = ClusterPhase::Available;
@@ -1550,5 +1703,506 @@ mod tests {
         );
         assert!(p.topology.sync_names.is_empty());
         assert!(!p.no_standby);
+    }
+
+    // --- replacing members ---
+
+    fn live4() -> Vec<HostInfo> {
+        vec![host("h1"), host("h2"), host("h3"), host("h4")]
+    }
+
+    fn healthy_at(epoch: u64) -> Vec<InstanceStatus> {
+        vec![
+            report("orders-0", "h1", "primary", epoch, 300, true),
+            report("orders-1", "h2", "replica", epoch, 100, true),
+            report("orders-2", "h3", "replica", epoch, 200, true),
+        ]
+    }
+
+    /// The stored commands with `instance` turned into a stored `Stop`, as a failover leaves it.
+    fn retire(cmds: &[(String, AgentCommand)], instance: &str) -> Vec<(String, AgentCommand)> {
+        cmds.iter()
+            .cloned()
+            .map(|(k, mut c)| {
+                if c.instance == instance {
+                    c.action = CommandAction::Stop;
+                }
+                (k, c)
+            })
+            .collect()
+    }
+
+    fn run_replace(
+        sp: &ClusterSpec,
+        topo: &Topology,
+        statuses: &[InstanceStatus],
+        live: &[HostInfo],
+        cmds: &[(String, AgentCommand)],
+        replaceable: &[&str],
+    ) -> Plan {
+        let set = failed(replaceable);
+        super::plan(
+            sp,
+            topo,
+            statuses,
+            live,
+            cmds,
+            Some(6500),
+            &failed(&[]),
+            &set,
+        )
+    }
+
+    /// The statuses of the cluster after the agent destroyed orders-1 and deleted its key.
+    fn without_orders_1() -> Vec<InstanceStatus> {
+        let mut s = healthy_at(1);
+        s.retain(|x| x.instance != "orders-1");
+        s
+    }
+
+    fn members_of(t: &Topology) -> Vec<(&str, &str)> {
+        t.members
+            .iter()
+            .map(|m| (m.instance.as_str(), m.host.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn a_retired_replica_is_replaced_at_once() {
+        let (topo, cmds) = available();
+        let stored = retire(&cmds, "orders-1");
+        let p = run_replace(
+            &spec(2, false),
+            &topo,
+            &healthy_at(1),
+            &live4(),
+            &stored,
+            &[],
+        );
+        assert!(p.changed);
+        // h2 is free once orders-1 is out, and it is the first host in sorted order.
+        assert_eq!(
+            p.replace,
+            Some(ReplaceEvent::Replaced {
+                old: "orders-1".into(),
+                old_host: "h2".into(),
+                new: "orders-3".into(),
+                host: "h2".into(),
+                reason: ReplaceReason::Retired,
+            })
+        );
+        assert_eq!(
+            members_of(&p.topology),
+            [("orders-0", "h1"), ("orders-2", "h3"), ("orders-3", "h2")]
+        );
+        assert_eq!(p.topology.next_ordinal, 4);
+        assert_eq!(p.topology.epoch, topo.epoch, "not a failover");
+        assert_eq!(p.topology.primary, topo.primary);
+        assert_eq!(p.topology.phase, ClusterPhase::Available);
+        assert_eq!(p.primary_put, None);
+        assert_eq!(
+            action_of(&p.commands, "orders-3"),
+            CommandAction::Run {
+                role: Role::Replica,
+                upstream: Some("orders-0".into()),
+                mode: ReplicationMode::Async,
+            }
+        );
+        let (key, destroy) = p
+            .commands
+            .iter()
+            .find(|(_, c)| c.instance == "orders-1")
+            .unwrap();
+        assert_eq!(key, &keys::command("h2", "orders-1"));
+        assert_eq!(destroy.action, CommandAction::Destroy);
+        assert_eq!(destroy.epoch, topo.epoch);
+        assert!(
+            !p.delete_keys.contains(key),
+            "the Destroy replaces the stored Stop"
+        );
+    }
+
+    #[test]
+    fn a_replaceable_replica_goes_to_the_spare_host() {
+        let (topo, cmds) = available();
+        // h2 is dead, so only h1, h3 and h4 are live.
+        let live = [host("h1"), host("h3"), host("h4")];
+        let p = run_replace(
+            &spec(2, false),
+            &topo,
+            &healthy_at(1),
+            &live,
+            &cmds,
+            &["orders-1"],
+        );
+        assert_eq!(
+            members_of(&p.topology),
+            [("orders-0", "h1"), ("orders-2", "h3"), ("orders-3", "h4")]
+        );
+        assert!(matches!(
+            p.replace,
+            Some(ReplaceEvent::Replaced {
+                reason: ReplaceReason::Unhealthy,
+                ..
+            })
+        ));
+        // The Destroy waits under the dead host's key and runs when it comes back.
+        let (key, c) = p
+            .commands
+            .iter()
+            .find(|(_, c)| c.instance == "orders-1")
+            .unwrap();
+        assert_eq!(key, &keys::command("h2", "orders-1"));
+        assert_eq!(c.action, CommandAction::Destroy);
+    }
+
+    #[test]
+    fn a_member_that_is_not_replaceable_stays() {
+        let (topo, cmds) = available();
+        let p = run_replace(&spec(2, false), &topo, &healthy_at(1), &live4(), &cmds, &[]);
+        assert_eq!(p.replace, None);
+        assert_eq!(p.topology, topo);
+        assert!(!p.changed);
+    }
+
+    #[test]
+    fn the_primary_is_never_replaced() {
+        let (topo, cmds) = available();
+        let p = run_replace(
+            &spec(2, false),
+            &topo,
+            &healthy_at(1),
+            &live4(),
+            &cmds,
+            &["orders-0"],
+        );
+        assert_eq!(p.replace, None);
+        assert_eq!(p.topology, topo);
+        // Not even a stored Stop on the primary makes it replaceable.
+        let stored = retire(&cmds, "orders-0");
+        let p = run_replace(
+            &spec(2, false),
+            &topo,
+            &healthy_at(1),
+            &live4(),
+            &stored,
+            &[],
+        );
+        assert_eq!(p.replace, None);
+    }
+
+    #[test]
+    fn nothing_is_replaced_outside_the_available_phase() {
+        let (topo, cmds) = available();
+        let stored = retire(&cmds, "orders-1");
+        for phase in [ClusterPhase::Creating, ClusterPhase::FailingOver] {
+            let t = Topology {
+                phase,
+                ..topo.clone()
+            };
+            let p = run_replace(
+                &spec(2, false),
+                &t,
+                &healthy_at(1),
+                &live4(),
+                &stored,
+                &["orders-2"],
+            );
+            assert_eq!(p.replace, None, "{phase:?}");
+            assert_eq!(p.topology.members, t.members, "{phase:?}");
+        }
+        let p = run_replace(
+            &spec(2, true),
+            &topo,
+            &healthy_at(1),
+            &live4(),
+            &stored,
+            &["orders-2"],
+        );
+        assert_eq!(p.replace, None, "deleting");
+    }
+
+    #[test]
+    fn a_pass_that_starts_a_failover_replaces_nothing() {
+        let (topo, cmds) = available();
+        let stored = retire(&cmds, "orders-1");
+        let set = failed(&["orders-2"]);
+        let p = super::plan(
+            &spec(2, false),
+            &topo,
+            &replicas_at(100, 200),
+            &live4(),
+            &stored,
+            Some(6500),
+            &failed(&["orders-0"]),
+            &set,
+        );
+        assert!(matches!(p.failover, Some(FailoverEvent::Started(_))));
+        assert_eq!(p.replace, None);
+    }
+
+    #[test]
+    fn with_no_free_host_nothing_changes() {
+        let (topo, cmds) = available();
+        // h2 is dead and there is no fourth host.
+        let live = [host("h1"), host("h3")];
+        let p = run_replace(
+            &spec(2, false),
+            &topo,
+            &healthy_at(1),
+            &live,
+            &cmds,
+            &["orders-1"],
+        );
+        assert_eq!(
+            p.replace,
+            Some(ReplaceEvent::NoHost {
+                old: "orders-1".into()
+            })
+        );
+        assert_eq!(p.topology, topo);
+        assert!(!p.changed);
+    }
+
+    #[test]
+    fn one_replacement_per_pass_lowest_ordinal_first() {
+        // orders-2 and orders-10 are both gone. Compared as numbers, 2 comes before 10.
+        let topo = Topology {
+            phase: ClusterPhase::Available,
+            epoch: 3,
+            primary: Some("orders-0".into()),
+            members: vec![
+                Member {
+                    instance: "orders-0".into(),
+                    host: "h1".into(),
+                },
+                Member {
+                    instance: "orders-10".into(),
+                    host: "h2".into(),
+                },
+                Member {
+                    instance: "orders-2".into(),
+                    host: "h3".into(),
+                },
+            ],
+            sync_names: Vec::new(),
+            writer_port: 6500,
+            next_ordinal: 11,
+        };
+        let live = [host("h1"), host("h4"), host("h5")];
+        let p = run_replace(
+            &spec(2, false),
+            &topo,
+            &[],
+            &live,
+            &[],
+            &["orders-10", "orders-2"],
+        );
+        let Some(ReplaceEvent::Replaced { old, new, .. }) = &p.replace else {
+            panic!("expected a replacement, got {:?}", p.replace)
+        };
+        assert_eq!((old.as_str(), new.as_str()), ("orders-2", "orders-11"));
+        assert!(p.topology.members.iter().any(|m| m.instance == "orders-10"));
+    }
+
+    #[test]
+    fn a_member_with_no_host_does_not_block_one_that_has_one() {
+        // orders-1 (lowest) is on a dead host and nothing else is free, but retiring orders-2
+        // frees h3, which is live.
+        let (topo, cmds) = available();
+        let stored = retire(&cmds, "orders-2");
+        let live = [host("h1"), host("h3")];
+        let p = run_replace(
+            &spec(2, false),
+            &topo,
+            &healthy_at(1),
+            &live,
+            &stored,
+            &["orders-1"],
+        );
+        let Some(ReplaceEvent::Replaced { old, host, .. }) = &p.replace else {
+            panic!("expected a replacement, got {:?}", p.replace)
+        };
+        assert_eq!((old.as_str(), host.as_str()), ("orders-2", "h3"));
+    }
+
+    #[test]
+    fn the_destroy_stays_until_the_status_key_is_gone() {
+        let (topo, cmds) = available();
+        let stored = retire(&cmds, "orders-1");
+        let first = run_replace(
+            &spec(2, false),
+            &topo,
+            &healthy_at(1),
+            &live4(),
+            &stored,
+            &[],
+        );
+        let stored = stored_after(&stored, &first);
+        let destroy_key = keys::command("h2", "orders-1");
+
+        // The agent has not removed it yet: its status key is still there.
+        let mut with_status = without_orders_1();
+        with_status.push(report("orders-1", "h2", "stopped", 1, 100, false));
+        let p = run_replace(
+            &spec(2, false),
+            &first.topology,
+            &with_status,
+            &live4(),
+            &stored,
+            &[],
+        );
+        assert!(!p.delete_keys.contains(&destroy_key));
+        assert!(!p.changed);
+
+        // The agent removed the instance and its status key.
+        let p = run_replace(
+            &spec(2, false),
+            &first.topology,
+            &without_orders_1(),
+            &live4(),
+            &stored,
+            &[],
+        );
+        assert_eq!(p.delete_keys, [destroy_key]);
+        assert!(p.changed);
+    }
+
+    #[test]
+    fn a_stale_run_or_stop_for_a_removed_member_is_deleted() {
+        let (topo, cmds) = available();
+        let stored = retire(&cmds, "orders-1");
+        let first = run_replace(
+            &spec(2, false),
+            &topo,
+            &healthy_at(1),
+            &live4(),
+            &stored,
+            &[],
+        );
+        // A Run for orders-1 is somehow stored again under another host's key.
+        let stale = (
+            keys::command("h3", "orders-1"),
+            AgentCommand {
+                cluster: "orders".into(),
+                instance: "orders-1".into(),
+                epoch: 1,
+                action: CommandAction::Run {
+                    role: Role::Replica,
+                    upstream: Some("orders-0".into()),
+                    mode: ReplicationMode::Async,
+                },
+            },
+        );
+        let mut stored = stored_after(&stored, &first);
+        stored.push(stale.clone());
+        let mut with_status = without_orders_1();
+        with_status.push(report("orders-1", "h2", "stopped", 1, 100, false));
+        let p = run_replace(
+            &spec(2, false),
+            &first.topology,
+            &with_status,
+            &live4(),
+            &stored,
+            &[],
+        );
+        assert_eq!(
+            p.delete_keys,
+            [stale.0],
+            "only the Run goes; the Destroy stays"
+        );
+    }
+
+    #[test]
+    fn a_new_ordinal_is_never_reused() {
+        let (topo, cmds) = available();
+        let live = live4();
+        let first = run_replace(
+            &spec(2, false),
+            &topo,
+            &healthy_at(1),
+            &live,
+            &retire(&cmds, "orders-1"),
+            &[],
+        );
+        assert_eq!(first.topology.next_ordinal, 4);
+        let stored = stored_after(&retire(&cmds, "orders-1"), &first);
+        // Now orders-3 (the new member) is retired too and gets replaced.
+        let stored = retire(&stored, "orders-3");
+        let second = run_replace(&spec(2, false), &first.topology, &[], &live, &stored, &[]);
+        let Some(ReplaceEvent::Replaced { new, .. }) = &second.replace else {
+            panic!("expected a replacement, got {:?}", second.replace)
+        };
+        assert_eq!(new, "orders-4");
+        assert_eq!(second.topology.next_ordinal, 5);
+        assert!(
+            !second
+                .topology
+                .members
+                .iter()
+                .any(|m| m.instance == "orders-1")
+        );
+    }
+
+    #[test]
+    fn sync_names_follow_the_new_members() {
+        let sp = sync_spec_of(2);
+        let (topo, cmds) = available_with(&sp);
+        assert_eq!(topo.sync_names, ["orders-1", "orders-2"]);
+        let stored = retire(&cmds, "orders-1");
+        let p = run_replace(&sp, &topo, &healthy_at(1), &live4(), &stored, &[]);
+        assert_eq!(p.topology.sync_names, ["orders-2", "orders-3"]);
+        assert!(!p.no_standby);
+    }
+
+    #[test]
+    fn replacing_is_idempotent_with_and_without_the_old_status_key() {
+        let (topo, cmds) = available();
+        let stored = retire(&cmds, "orders-1");
+        let first = run_replace(
+            &spec(2, false),
+            &topo,
+            &healthy_at(1),
+            &live4(),
+            &stored,
+            &[],
+        );
+        let after = stored_after(&stored, &first);
+
+        // With the old status key: the Destroy is kept and nothing changes.
+        let mut with = without_orders_1();
+        with.push(report("orders-1", "h2", "stopped", 1, 100, false));
+        let again = run_replace(
+            &spec(2, false),
+            &first.topology,
+            &with,
+            &live4(),
+            &after,
+            &[],
+        );
+        assert!(!again.changed, "waiting for the agent is not a change");
+        assert_eq!(again.replace, None);
+
+        // Without it: the Destroy is deleted once, and then nothing changes.
+        let gone = run_replace(
+            &spec(2, false),
+            &first.topology,
+            &without_orders_1(),
+            &live4(),
+            &after,
+            &[],
+        );
+        assert!(gone.changed);
+        let after = stored_after(&after, &gone);
+        let again = run_replace(
+            &spec(2, false),
+            &gone.topology,
+            &without_orders_1(),
+            &live4(),
+            &after,
+            &[],
+        );
+        assert!(!again.changed);
+        assert_eq!(again.topology, first.topology);
     }
 }
