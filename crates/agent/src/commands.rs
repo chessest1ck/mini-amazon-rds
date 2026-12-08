@@ -87,6 +87,7 @@ pub async fn list_commands(client: &mut Client, host: &HostId) -> Result<Vec<Age
 /// Do one step for one command. Safe to repeat: running a running container,
 /// stopping a stopped one, or destroying a missing one changes nothing.
 pub async fn apply_step(
+    client: &mut Client,
     rt: &Runtime,
     cmd: &AgentCommand,
     step: &Step,
@@ -110,6 +111,10 @@ pub async fn apply_step(
         Step::Destroy => {
             rt.remove(&cmd.instance, true).await?;
             epoch_seen.lock().unwrap().remove(&cmd.instance);
+            // The instance is gone, so its status must go too. Done on every
+            // pass (deleting a missing key is fine), so a status report that
+            // raced with the removal gets cleaned up 2 s later.
+            client.delete(keys::status(&cmd.cluster, &cmd.instance), None).await?;
         }
     }
     Ok(())
@@ -172,7 +177,7 @@ async fn apply_all(client: &mut Client, rt: &Runtime, host: &HostId, epoch_seen:
     };
     for cmd in commands {
         let result = match plan_command(host, &cmd) {
-            Ok(step) => apply_step(rt, &cmd, &step, epoch_seen).await,
+            Ok(step) => apply_step(client, rt, &cmd, &step, epoch_seen).await,
             Err(e) => Err(e),
         };
         if let Err(e) = result {
