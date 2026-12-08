@@ -10,7 +10,7 @@ mod stuck;
 
 use api::AppState;
 use config::Config;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 #[tokio::main]
 async fn main() {
@@ -46,7 +46,7 @@ async fn main() {
     info!("connected to etcd");
 
     // The API runs on every controller. Only the leader reconciles.
-    let leadership = leader::spawn(client.clone(), cfg.controller_id.clone());
+    let (leadership, resigner) = leader::spawn(client.clone(), cfg.controller_id.clone());
     tokio::spawn(reconciler::run(
         client.clone(),
         cfg.port_range.clone(),
@@ -63,8 +63,50 @@ async fn main() {
     };
     info!("HTTP API listening on {}", cfg.listen_addr);
     let app = api::router(AppState { etcd: client });
-    if let Err(e) = axum::serve(listener, app).await {
-        error!("server error: {e}");
-        std::process::exit(1);
+
+    // On SIGTERM or SIGINT: resign leadership first, so the other controller can take over
+    // at once, then let the HTTP server finish its open requests and exit.
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = std::future::IntoFuture::into_future(
+        axum::serve(listener, app).with_graceful_shutdown(async {
+            let _ = stop_rx.await;
+        }),
+    );
+    tokio::pin!(server);
+    tokio::select! {
+        result = &mut server => {
+            if let Err(e) = result {
+                error!("server error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        _ = shutdown_signal() => info!("shutting down"),
+    }
+    resigner.resign().await;
+    let _ = stop_tx.send(());
+    // A client holding a connection open must not keep us from exiting.
+    if tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .is_err()
+    {
+        warn!("open connections did not finish in 5 s; exiting anyway");
+    }
+}
+
+/// Resolves on SIGTERM (what `docker stop` sends) or SIGINT (Ctrl-C).
+async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let (Ok(mut term), Ok(mut int)) = (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+    ) else {
+        // Without handlers there is nothing to wait for. Never resolve, as before.
+        std::future::pending::<()>().await;
+        return;
+    };
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = int.recv() => {}
     }
 }
