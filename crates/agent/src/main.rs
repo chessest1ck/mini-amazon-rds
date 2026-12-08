@@ -14,7 +14,7 @@ use etcd_client::Client;
 use minirds_agent::cleanup::run_cleanup_loop;
 use minirds_agent::commands::run_command_loop;
 use minirds_agent::fence::run_fence_loop;
-use minirds_agent::heartbeat::run_lease_loop;
+use minirds_agent::heartbeat::{last_renewed_now, run_lease_loop};
 use minirds_agent::runtime::Runtime;
 use minirds_agent::status::{run_status_loop, seed_epoch_seen};
 use minirds_agent::sync::run_sync_loop;
@@ -63,11 +63,12 @@ async fn main() -> Result<()> {
     //    "clear away leftovers from deleted clusters",
     //    "keep each primary's sync setting right".
     let (lease_tx, _lease_rx) = watch::channel(None);
+    let last_renewed = last_renewed_now();
     let info = HostInfo {
         host: host.clone(),
         agent_url,
     };
-    let lease = tokio::spawn(run_lease_loop(client.clone(), info, lease_tx));
+    let lease = tokio::spawn(run_lease_loop(client.clone(), info, lease_tx, last_renewed.clone()));
     let status = tokio::spawn(run_status_loop(
         client.clone(),
         rt.clone(),

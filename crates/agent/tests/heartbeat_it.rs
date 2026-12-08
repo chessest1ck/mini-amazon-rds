@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::{HostInfo, keys};
 use etcd_client::Client;
-use minirds_agent::heartbeat::run_lease_loop;
+use minirds_agent::heartbeat::{last_renewed_now, run_lease_loop};
 use tokio::sync::watch;
 
 async fn etcd() -> Client {
@@ -39,7 +39,7 @@ async fn host_key_disappears_after_agent_stops() {
 
     // Start the lease loop, like the agent does.
     let (tx, mut rx) = watch::channel(None);
-    let task = tokio::spawn(run_lease_loop(etcd().await, host.clone(), tx));
+    let task = tokio::spawn(run_lease_loop(etcd().await, host.clone(), tx, last_renewed_now()));
 
     // Within 2 s we hold a lease and the key is there.
     tokio::time::timeout(Duration::from_secs(2), rx.wait_for(|l| l.is_some()))
