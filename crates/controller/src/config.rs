@@ -8,11 +8,14 @@ use std::ops::RangeInclusive;
 /// - `MINIRDS_LISTEN`: address for the HTTP API. Defaults to `127.0.0.1:8080`.
 /// - `MINIRDS_PORT_RANGE`: writer ports to hand out to clusters, as `first-last`, both
 ///   included. Defaults to `6500-6599`.
+/// - `MINIRDS_CONTROLLER_ID`: this controller's name in the leader election and the logs.
+///   Defaults to the hostname (`HOSTNAME`), then to `controller`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub etcd_endpoints: Vec<String>,
     pub listen_addr: SocketAddr,
     pub port_range: RangeInclusive<u16>,
+    pub controller_id: String,
 }
 
 impl Config {
@@ -44,10 +47,18 @@ impl Config {
             format!("MINIRDS_PORT_RANGE={range_raw:?} is not a port range like 6500-6599")
         })?;
 
+        // The id is only a label. Two controllers with the same id still elect one leader.
+        let controller_id = get("MINIRDS_CONTROLLER_ID")
+            .or_else(|| get("HOSTNAME"))
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| "controller".to_string());
+
         Ok(Self {
             etcd_endpoints,
             listen_addr,
             port_range,
+            controller_id,
         })
     }
 }
@@ -79,6 +90,24 @@ mod tests {
         assert_eq!(cfg.etcd_endpoints, vec!["http://127.0.0.1:2379"]);
         assert_eq!(cfg.listen_addr, "127.0.0.1:8080".parse().unwrap());
         assert_eq!(cfg.port_range, 6500..=6599);
+        assert_eq!(cfg.controller_id, "controller");
+    }
+
+    #[test]
+    fn controller_id_prefers_the_setting_then_the_hostname() {
+        let both = [("MINIRDS_CONTROLLER_ID", " ctl-a "), ("HOSTNAME", "box")];
+        let cfg = Config::from_lookup(env(&both)).unwrap();
+        assert_eq!(cfg.controller_id, "ctl-a");
+
+        let cfg = Config::from_lookup(env(&[("HOSTNAME", "box")])).unwrap();
+        assert_eq!(cfg.controller_id, "box");
+
+        let blank = [("MINIRDS_CONTROLLER_ID", "  "), ("HOSTNAME", "box")];
+        let cfg = Config::from_lookup(env(&blank)).unwrap();
+        assert_eq!(
+            cfg.controller_id, "controller",
+            "a blank setting is not an id"
+        );
     }
 
     #[test]

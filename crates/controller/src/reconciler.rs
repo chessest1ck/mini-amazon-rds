@@ -1,6 +1,8 @@
 //! The reconcile loop: read what is stored, plan each cluster, apply the plan, and judge the
 //! health of running members.
 //!
+//! Only the leader controller reconciles; see `leader`. A follower wakes up and does nothing.
+//!
 //! Design: level-triggered. Every wake-up (a watch event or the 5 s tick) re-reads all
 //! clusters and their instance statuses. The watch only makes the loop react sooner;
 //! the timer means a missed watch event is caught on the next tick. Status reports do not
@@ -13,10 +15,12 @@ use std::time::{Duration, Instant};
 use common::health::Utc;
 use common::{ClusterId, ClusterPhase, InstanceId, MemberHealth, Role, keys};
 use etcd_client::{Client, WatchOptions, WatchResponse, WatchStream};
+use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 
 use crate::detect::{self, FailureTracker, MemberReport, PgProbe};
+use crate::leader::Leadership;
 use crate::{plan, store};
 
 const TICK: Duration = Duration::from_secs(5);
@@ -24,10 +28,15 @@ const TICK: Duration = Duration::from_secs(5);
 enum Wake {
     Tick,
     Event,
+    Leader,
     WatchBroken,
 }
 
-pub async fn run(client: Client, port_range: RangeInclusive<u16>) {
+pub async fn run(
+    client: Client,
+    port_range: RangeInclusive<u16>,
+    mut leader: watch::Receiver<Option<Leadership>>,
+) {
     let mut tick = tokio::time::interval(TICK);
     // After a slow pass, wait a full tick again instead of running the missed ones at once.
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -45,6 +54,8 @@ pub async fn run(client: Client, port_range: RangeInclusive<u16>) {
         let wake = match watch.as_mut() {
             Some(stream) => tokio::select! {
                 _ = tick.tick() => Wake::Tick,
+                // Reconcile at once on becoming leader instead of waiting for the tick.
+                _ = leadership_changed(&mut leader) => Wake::Leader,
                 msg = stream.message() => match msg {
                     Ok(Some(resp)) if wakes_loop(&resp) => Wake::Event,
                     Ok(Some(_)) => continue,
@@ -53,8 +64,10 @@ pub async fn run(client: Client, port_range: RangeInclusive<u16>) {
                 },
             },
             None => {
-                tick.tick().await;
-                Wake::Tick
+                tokio::select! {
+                    _ = tick.tick() => Wake::Tick,
+                    _ = leadership_changed(&mut leader) => Wake::Leader,
+                }
             }
         };
 
@@ -62,7 +75,32 @@ pub async fn run(client: Client, port_range: RangeInclusive<u16>) {
             // Re-created at the top of the next loop. The timer keeps us going meanwhile.
             watch = None;
         }
-        reconcile_all(&client, &port_range, &PgProbe, &mut tracker, &mut health).await;
+
+        let leadership = leader.borrow().clone();
+        let Some(leadership) = leadership else {
+            // A follower does not detect, plan or write. When it becomes leader it starts
+            // with empty failure streaks, which only delays a failover by about FAIL_AFTER.
+            tracker = FailureTracker::default();
+            health.clear();
+            continue;
+        };
+        reconcile_all(
+            &client,
+            &port_range,
+            &leadership,
+            &PgProbe,
+            &mut tracker,
+            &mut health,
+        )
+        .await;
+    }
+}
+
+/// Resolves when leadership changes. Never resolves if the election task has gone away, so
+/// the loop falls back to the timer instead of spinning.
+async fn leadership_changed(leader: &mut watch::Receiver<Option<Leadership>>) {
+    if leader.changed().await.is_err() {
+        std::future::pending::<()>().await;
     }
 }
 
@@ -102,6 +140,7 @@ async fn open_watch(client: &Client) -> Option<WatchStream> {
 async fn reconcile_all(
     client: &Client,
     port_range: &RangeInclusive<u16>,
+    leadership: &Leadership,
     probe: &PgProbe,
     tracker: &mut FailureTracker,
     health: &mut HashMap<ClusterId, Vec<MemberReport>>,
@@ -208,7 +247,7 @@ async fn reconcile_all(
         if !plan.changed {
             continue;
         }
-        match store::apply_plan(client, &id, rev, &plan).await {
+        match store::apply_plan(client, &id, rev, leadership, &plan).await {
             Ok(true) => {
                 if plan.topology.writer_port != 0 {
                     used_ports.insert(plan.topology.writer_port);
@@ -222,8 +261,12 @@ async fn reconcile_all(
                     "reconcile: applied plan"
                 );
             }
-            // The topology changed after we read it. The next tick plans again from fresh data.
-            Ok(false) => info!(cluster = %id, "reconcile: topology changed; retrying next tick"),
+            // The topology changed after we read it, or we are no longer the leader. The
+            // next tick plans again from fresh data, or does nothing if we are a follower.
+            Ok(false) => info!(
+                cluster = %id,
+                "reconcile: topology or leadership changed; retrying next tick"
+            ),
             Err(e) => warn!(cluster = %id, "reconcile: could not apply plan: {e}"),
         }
     }

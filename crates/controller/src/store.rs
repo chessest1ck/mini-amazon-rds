@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use common::{AgentCommand, ClusterPhase, ClusterSpec, HostInfo, InstanceStatus, Topology, keys};
 use etcd_client::{Client, Compare, CompareOp, GetOptions, KeyValue, Txn, TxnOp, TxnOpResponse};
 
+use crate::leader::Leadership;
 use crate::plan::Plan;
 
 /// A new cluster has no writer port. The reconciler assigns one at placement.
@@ -231,6 +232,10 @@ pub async fn list_all_commands(client: &Client) -> Result<Vec<(String, AgentComm
 /// plan made from an older topology cannot overwrite a newer one. Returns `false` when that
 /// comparison fails; the caller retries on the next tick.
 ///
+/// The transaction also checks that the leader's election key still has the revision it was
+/// won at. A controller that was paused and lost its lease finds the key gone or replaced,
+/// so its write does nothing, even if it has not noticed yet.
+///
 /// Deletes use the exact keys from the plan, never a prefix. A key is never both put and
 /// deleted in the same transaction, because etcd rejects duplicate keys in one transaction.
 /// For a cluster being removed, the topology is deleted under the same guard that protects
@@ -239,6 +244,7 @@ pub async fn apply_plan(
     client: &Client,
     cluster: &str,
     topo_rev: i64,
+    leader: &Leadership,
     plan: &Plan,
 ) -> Result<bool, StoreError> {
     let mut kv = client.kv_client();
@@ -271,7 +277,10 @@ pub async fn apply_plan(
     }
 
     let txn = Txn::new()
-        .when([Compare::mod_revision(topo_key, CompareOp::Equal, topo_rev)])
+        .when([
+            Compare::mod_revision(topo_key, CompareOp::Equal, topo_rev),
+            Compare::create_revision(leader.key.as_str(), CompareOp::Equal, leader.rev),
+        ])
         .and_then(ops);
     Ok(kv.txn(txn).await?.succeeded())
 }
