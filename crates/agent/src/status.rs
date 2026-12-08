@@ -12,10 +12,14 @@ use std::time::Duration;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use common::pg::{self, PgProbe};
-use common::{HostId, InstanceId, InstanceStatus, Role, Topology, instance_addr, keys};
+use common::{
+    AgentCommand, CommandAction, HostId, InstanceId, InstanceStatus, Role, Topology, instance_addr,
+    keys,
+};
 use etcd_client::Client;
 use tracing::warn;
 
+use crate::commands::list_commands;
 use crate::fence::Fenced;
 use crate::runtime::Runtime;
 
@@ -46,6 +50,14 @@ pub fn apply_fenced(role: Role, is_fenced: bool) -> Role {
     } else {
         role
     }
+}
+
+/// Should we write a status for this local instance? Only while the controller
+/// still wants it (it has a command for it) and isn't destroying it. A leftover
+/// container from a deleted cluster has no command, so it can't bring back
+/// status keys the controller already removed.
+pub fn should_report(cmd: Option<&AgentCommand>) -> bool {
+    matches!(cmd, Some(c) if c.action != CommandAction::Destroy)
 }
 
 /// "orders-1" -> "orders", "orders-eu-2" -> "orders-eu". Instance ids are
@@ -150,11 +162,20 @@ async fn report_once(
     fenced: &Fenced,
     last: &mut HashMap<InstanceId, LastSeen>,
 ) -> Result<()> {
+    // What the controller currently wants on this host, by instance.
+    let commands: HashMap<InstanceId, AgentCommand> = list_commands(client, host)
+        .await?
+        .into_iter()
+        .map(|c| (c.instance.clone(), c))
+        .collect();
     for (instance, running) in rt.list_local(host).await? {
         let Some(cluster) = cluster_of_instance(&instance) else {
             warn!(%instance, "container name is not {{cluster}}-{{ordinal}}, skipping");
             continue;
         };
+        if !should_report(commands.get(&instance)) {
+            continue;
+        }
         let probe = if running {
             probe_instance(&instance).await
         } else {
@@ -232,6 +253,25 @@ mod tests {
         assert_eq!(apply_fenced(Role::Primary, true), Role::Fenced);
         assert_eq!(apply_fenced(Role::Primary, false), Role::Primary);
         assert_eq!(apply_fenced(Role::Stopped, true), Role::Stopped);
+    }
+
+    #[test]
+    fn reports_only_instances_the_controller_still_wants() {
+        let cmd = |action| AgentCommand {
+            cluster: "orders".into(),
+            instance: "orders-1".into(),
+            epoch: 1,
+            action,
+        };
+        let run = cmd(CommandAction::Run {
+            role: Role::Replica,
+            upstream: Some("orders-0".into()),
+            mode: common::ReplicationMode::Async,
+        });
+        assert!(should_report(Some(&run)));
+        assert!(should_report(Some(&cmd(CommandAction::Stop))), "the controller waits for Stopped");
+        assert!(!should_report(Some(&cmd(CommandAction::Destroy))));
+        assert!(!should_report(None), "leftover with no command");
     }
 
     #[test]
