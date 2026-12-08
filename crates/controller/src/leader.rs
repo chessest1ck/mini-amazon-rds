@@ -10,13 +10,18 @@
 //! Every write the reconciler makes is also guarded by that revision (see
 //! `store::apply_plan`), so a leader that was paused and lost its lease cannot write even
 //! before it notices.
+//!
+//! On shutdown the leader resigns: it deletes its election key (only if it is still ours) and
+//! revokes its lease, so the next controller leads within a second or two instead of waiting
+//! for the lease to run out.
 
 use std::time::Duration;
 
 use common::keys;
-use etcd_client::Client;
+use etcd_client::{Client, Compare, CompareOp, Txn, TxnOp};
 use tokio::sync::watch;
-use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
+use tokio::task::JoinHandle;
+use tokio::time::{MissedTickBehavior, interval, timeout};
 use tracing::{info, warn};
 
 /// How long the election key lives without a renewal.
@@ -37,38 +42,121 @@ pub struct Leadership {
 }
 
 /// Start campaigning in the background. The receiver holds `Some` while this controller
-/// is the leader.
-pub fn spawn(client: Client, id: String) -> watch::Receiver<Option<Leadership>> {
+/// is the leader. The `Resigner` stops the campaign and gives up leadership.
+pub fn spawn(client: Client, id: String) -> (watch::Receiver<Option<Leadership>>, Resigner) {
     let (tx, rx) = watch::channel(None);
-    tokio::spawn(run(client, id, tx));
-    rx
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let task = tokio::spawn(run(client, id, tx, stop_rx));
+    (
+        rx,
+        Resigner {
+            stop: stop_tx,
+            task,
+        },
+    )
 }
 
-async fn run(client: Client, id: String, tx: watch::Sender<Option<Leadership>>) {
-    loop {
-        let reason = term(&client, &id, &tx).await;
-        // Drop leadership first, so the reconciler stops before we do anything else.
-        if tx.send_replace(None).is_some() {
-            info!(controller = %id, %reason, "lost leadership");
-        } else {
-            warn!(controller = %id, %reason, "election failed, campaigning again");
+/// Handle for shutting the election task down.
+pub struct Resigner {
+    stop: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl Resigner {
+    /// Stop campaigning, delete our election key if we hold it, and revoke the lease.
+    /// Gives up after a few seconds so shutdown cannot hang on a broken etcd.
+    pub async fn resign(self) {
+        self.stop.send_replace(true);
+        let _ = timeout(CALL_TIMEOUT + Duration::from_secs(1), self.task).await;
+    }
+}
+
+/// Why a lease ended.
+enum Exit {
+    /// Something went wrong. Campaign again.
+    Lost(String),
+    /// We were asked to stop. `resigned` is true if we were the leader.
+    Shutdown { resigned: bool },
+}
+
+async fn run(
+    client: Client,
+    id: String,
+    tx: watch::Sender<Option<Leadership>>,
+    mut stop: watch::Receiver<bool>,
+) {
+    while !*stop.borrow() {
+        match term(&client, &id, &tx, &mut stop).await {
+            Exit::Shutdown { resigned: true } => {
+                info!(controller = %id, "resigned leadership");
+                return;
+            }
+            Exit::Shutdown { resigned: false } => {
+                info!(controller = %id, "stopped campaigning");
+                return;
+            }
+            Exit::Lost(reason) => {
+                // Drop leadership first, so the reconciler stops before we do anything else.
+                if tx.send_replace(None).is_some() {
+                    info!(controller = %id, %reason, "lost leadership");
+                } else {
+                    warn!(controller = %id, %reason, "election failed, campaigning again");
+                }
+            }
         }
-        sleep(RETRY_AFTER).await;
+        // A stop request ends the pause early.
+        let _ = timeout(RETRY_AFTER, stop.changed()).await;
     }
 }
 
 /// One lease: campaign, lead while the lease holds, and return why it ended.
-async fn term(client: &Client, id: &str, tx: &watch::Sender<Option<Leadership>>) -> String {
+async fn term(
+    client: &Client,
+    id: &str,
+    tx: &watch::Sender<Option<Leadership>>,
+    stop: &mut watch::Receiver<bool>,
+) -> Exit {
     let mut c = client.clone();
     let lease = match timeout(CALL_TIMEOUT, c.lease_grant(LEASE_TTL_SECS, None)).await {
         Ok(Ok(resp)) => resp.id(),
-        Ok(Err(e)) => return format!("could not get a lease: {e}"),
-        Err(_) => return "getting a lease timed out".to_string(),
+        Ok(Err(e)) => return Exit::Lost(format!("could not get a lease: {e}")),
+        Err(_) => return Exit::Lost("getting a lease timed out".to_string()),
     };
-    let reason = lead_with(client, id, lease, tx).await;
-    // Best effort. It lets the next campaigner in at once when only our key was lost.
+    // Dropping `lead_with` here is safe: the leadership it published is still in `tx`.
+    let exit = tokio::select! {
+        reason = lead_with(client, id, lease, tx) => Exit::Lost(reason),
+        _ = stop.changed() => {
+            // Tell the reconciler first, so it stops writing, then give the key up.
+            let held = tx.send_replace(None);
+            if let Some(held) = &held {
+                resign_key(client, held).await;
+            }
+            Exit::Shutdown { resigned: held.is_some() }
+        }
+    };
+    // Best effort. It lets the next campaigner in at once when only our key was lost, and it
+    // removes our place in the queue when we were not the leader yet.
     let _ = timeout(CALL_TIMEOUT, c.lease_revoke(lease)).await;
-    reason
+    exit
+}
+
+/// Delete the election key only if it still has the revision we won it at, in one
+/// transaction. Never removes another controller's key. Best effort.
+async fn resign_key(client: &Client, held: &Leadership) {
+    let txn = Txn::new()
+        .when([Compare::create_revision(
+            held.key.as_str(),
+            CompareOp::Equal,
+            held.rev,
+        )])
+        .and_then([TxnOp::delete(held.key.as_str(), None)]);
+    let mut kv = client.kv_client();
+    match timeout(CALL_TIMEOUT, kv.txn(txn)).await {
+        Ok(Ok(resp)) if resp.succeeded() => {}
+        Ok(Ok(_)) => warn!(key = %held.key, "election key is no longer ours; left it alone"),
+        Ok(Err(e)) => warn!(key = %held.key, "could not delete the election key: {e}"),
+        Err(_) => warn!(key = %held.key, "deleting the election key timed out"),
+    }
 }
 
 async fn lead_with(

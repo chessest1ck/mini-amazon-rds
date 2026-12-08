@@ -6,6 +6,7 @@
 # Fake hosts hold long leases. A background loop rewrites every instance's status each second
 # from small files in $TMP/st, so the statuses stay fresh and the test can change them.
 # The primary reports db_reachable false, which is how detection fails it without a database.
+# The cluster is in sync mode, to check that sync_names drops the old primary.
 #
 # Needs Docker, cargo, protoc and curl. Run: bash crates/controller/failover-test.sh
 set -euo pipefail
@@ -116,10 +117,11 @@ LOOP=$!
 
 # 1. A three-member cluster becomes available.
 curl -sf -X POST "$B/clusters" -H 'content-type: application/json' \
-  -d '{"name":"orders","replicas":2}' >/dev/null || fail "create orders"
+  -d '{"name":"orders","replicas":2,"mode":"sync"}' >/dev/null || fail "create orders"
 cluster_available() { curl -sf "$B/clusters/orders" | grep -q '"phase":"available"'; }
 wait_until 40 "the cluster becomes available" cluster_available
 has '"primary":"orders-0"' topology || fail "the primary should start as orders-0"
+has '"sync_names":["orders-1","orders-2"]' topology || fail "a sync cluster lists both replicas"
 
 # 2. The primary's database stops answering. After 10 to 20 s the controller starts a failover.
 set_state orders-0 h1 primary 1 300 false null
@@ -129,7 +131,10 @@ echo "    failover started after about $((SECONDS - started))s"
 has '"epoch":2' topology || fail "the epoch should be 2"
 has '"primary":"orders-2"' topology || fail "the replica with the most WAL should be chosen"
 [ "$(primary_key)" = "orders-0" ] || fail "/primary must still name the old primary"
+has '"sync_names":["orders-1"]' topology ||
+  fail "sync_names must drop the old primary and the new primary"
 echo "ok: epoch 2, primary is orders-2, /primary still names orders-0"
+echo "ok: sync_names is orders-1 only, without the stopped old primary"
 
 has '"role":"primary"' command_of h3 orders-2 || fail "orders-2 should be told to run as primary"
 has '"epoch":2' command_of h3 orders-2 || fail "the command for orders-2 should carry epoch 2"
@@ -151,6 +156,7 @@ has '"epoch":2' topology || fail "the epoch should still be 2"
 sleep 12
 has '"epoch":2' topology || fail "the epoch changed again"
 has '"phase":"available"' topology || fail "the phase should stay available"
+has '"sync_names":["orders-1"]' topology || fail "sync_names changed after the failover"
 has '"action":"stop"' command_of h1 orders-0 || fail "the old primary must stay stopped"
 [ "$(primary_key)" = "orders-2" ] || fail "/primary changed again"
 echo "ok: stable after the failover, and the old primary stays stopped"

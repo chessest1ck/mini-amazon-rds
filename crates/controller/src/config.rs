@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::ops::RangeInclusive;
+use std::time::Duration;
 
 /// Runtime configuration, read from environment variables.
 ///
@@ -10,12 +11,15 @@ use std::ops::RangeInclusive;
 ///   included. Defaults to `6500-6599`.
 /// - `MINIRDS_CONTROLLER_ID`: this controller's name in the leader election and the logs.
 ///   Defaults to the hostname (`HOSTNAME`), then to `controller`.
+/// - `MINIRDS_FAILOVER_WARN_AFTER`: seconds a cluster may stay in `failing_over` before the
+///   controller starts warning about it. Defaults to 60. Must be at least 1.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub etcd_endpoints: Vec<String>,
     pub listen_addr: SocketAddr,
     pub port_range: RangeInclusive<u16>,
     pub controller_id: String,
+    pub failover_warn_after: Duration,
 }
 
 impl Config {
@@ -54,11 +58,25 @@ impl Config {
             .filter(|id| !id.is_empty())
             .unwrap_or_else(|| "controller".to_string());
 
+        let warn_raw = get("MINIRDS_FAILOVER_WARN_AFTER").unwrap_or_else(|| "60".to_string());
+        let failover_warn_after = warn_raw
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|secs| *secs > 0)
+            .map(Duration::from_secs)
+            .ok_or_else(|| {
+                format!(
+                    "MINIRDS_FAILOVER_WARN_AFTER={warn_raw:?} is not a number of seconds above 0"
+                )
+            })?;
+
         Ok(Self {
             etcd_endpoints,
             listen_addr,
             port_range,
             controller_id,
+            failover_warn_after,
         })
     }
 }
@@ -91,6 +109,22 @@ mod tests {
         assert_eq!(cfg.listen_addr, "127.0.0.1:8080".parse().unwrap());
         assert_eq!(cfg.port_range, 6500..=6599);
         assert_eq!(cfg.controller_id, "controller");
+        assert_eq!(cfg.failover_warn_after, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn parses_the_failover_warn_time() {
+        let cfg = Config::from_lookup(env(&[("MINIRDS_FAILOVER_WARN_AFTER", " 5 ")])).unwrap();
+        assert_eq!(cfg.failover_warn_after, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn rejects_a_bad_failover_warn_time() {
+        for bad in ["", "0", "-1", "1.5", "soon"] {
+            let err =
+                Config::from_lookup(env(&[("MINIRDS_FAILOVER_WARN_AFTER", bad)])).unwrap_err();
+            assert!(err.contains("MINIRDS_FAILOVER_WARN_AFTER"), "{bad:?}");
+        }
     }
 
     #[test]

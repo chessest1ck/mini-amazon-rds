@@ -31,6 +31,7 @@ Configuration (environment variables):
 | `MINIRDS_LISTEN` | `127.0.0.1:8080`        | Address for the HTTP API                             |
 | `MINIRDS_PORT_RANGE` | `6500-6599`         | Writer ports handed out to clusters, both ends included |
 | `MINIRDS_CONTROLLER_ID` | hostname         | This controller's name in the leader election and the logs |
+| `MINIRDS_FAILOVER_WARN_AFTER` | `60`       | Seconds in `failing_over` before the controller warns (see Failover) |
 | `RUST_LOG`       | `info`                  | Log filter, e.g. `RUST_LOG=debug`                    |
 
 ## Try it with curl
@@ -241,13 +242,23 @@ the leader, and the others queue behind it.
 - **Failure streaks start empty on a new leader.** They are only in memory, so a takeover
   delays a failure verdict by about 10 s.
 - **Takeover time.** When the leader dies, its key goes away after the 5 s TTL, so the other
-  controller leads about 5 s later.
+  controller leads about 5 s later. A leader that is stopped cleanly is faster (see Shutdown).
+
+**Shutdown.** The controller handles SIGTERM (what `docker stop` sends) and SIGINT. A leader
+resigns first: it stops campaigning, deletes its election key and revokes its lease, each
+with a 2 s timeout so shutdown cannot hang. The key is deleted in one transaction that checks
+it still has the revision the controller won it at, so a resigning controller never removes
+another controller's key. It logs `resigned leadership`, and the other controller leads
+within about 2 s instead of 5 s. Then the HTTP server finishes its open requests (at most 5 s)
+and the process exits with status 0. A follower that gets a signal only gives up its place in
+the queue, and leaves the leader's key alone.
 
 Test it (needs Docker, cargo, protoc and curl; uses its own etcd and ports 23791, 18091 and
 18092, and does not touch the compose stack):
 
 ```sh
 bash crates/controller/leader-test.sh
+bash crates/controller/resign-test.sh   # shutdown; ports 23793, 18094 and 18095
 ```
 
 It checks that only one controller becomes leader, that clusters created through either API
@@ -283,14 +294,26 @@ If the candidate fails before it is confirmed, the controller retires it and cho
 at `epoch + 1`. With no other candidate it stays in `failing_over` and warns each pass. A
 cluster being deleted always follows the delete path.
 
+**A stuck failover.** The controller never aborts a failover, because the candidate may only
+be slow. After `MINIRDS_FAILOVER_WARN_AFTER` seconds (default 60) in `failing_over`, it logs a
+warning on every pass with the cluster, the candidate, the epoch, how long it has waited, and
+what the candidate's status shows (role, epoch seen, db reachable, or no status). The clock is
+kept in memory, so a new leader starts it again.
+
+**`sync_names` after a failover.** In sync mode it lists the members that are not the primary
+and not retired, so the stopped old primary is not in it. If that leaves no standby, it stays
+empty, the mode is not changed, and the controller warns on every pass that the cluster has no
+standby and writes will wait. Writes stay stalled until a standby exists, which needs
+replacement members. The agent reads an empty `sync_names` as "every other member" (see
+`sync_targets` in the agent), so it may still wait for the stopped member.
+
 **Does not do yet.**
 - Carry out the promotion. That is the agent's job: today a `Run` as primary for a running
   replica is not carried out. The tests use fake statuses.
 - Make the proxy follow `/primary`.
 - Rejoin the old primary, replace dead members, run `pg_rewind`, create replication slots on
   the new primary, or keep a failover lock and workflow records.
-- Fix `sync_names` after a failover. It is still computed from the members, so it still lists
-  the stopped old primary.
+- Replace members, so a sync cluster that lost its standby cannot accept writes again.
 
 Test it (needs Docker, cargo, protoc and curl; uses its own etcd and ports 23792 and 18093,
 and does not touch the compose stack):
