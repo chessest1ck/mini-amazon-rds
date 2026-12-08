@@ -353,7 +353,8 @@ The clocks are in memory (`replace.rs`), so a new leader starts them again, whic
 replacement. The primary is never replaced.
 
 **The step.** In `plan::plan`, at most one member per pass, lowest ordinal first (`x-2` before
-`x-10`), and none in a pass that starts or confirms a failover. For the chosen member `old`:
+`x-10`), none in a pass that starts or confirms a failover, and none while the primary has failed
+with no candidate (a new replica would copy from a dead primary). For the chosen member `old`:
 
 1. The new member is `{cluster}-{next_ordinal}` on the first sorted live host that holds no other
    member. `old`'s own host counts as free, so a retired member on a live host can be replaced on

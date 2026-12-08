@@ -168,8 +168,14 @@ pub fn plan(
             failed,
             &mut retired,
         );
-        // One replacement per pass, and none in a pass that starts or confirms a failover.
-        if topo.phase == ClusterPhase::Available && next.phase == ClusterPhase::Available {
+        // One replacement per pass, and none in a pass that starts or confirms a failover. Also
+        // none while the primary has failed with no candidate: a new replica would copy from a
+        // dead primary and never become healthy.
+        let primary_failed = next.primary.as_ref().is_some_and(|p| failed.contains(p));
+        if topo.phase == ClusterPhase::Available
+            && next.phase == ClusterPhase::Available
+            && !primary_failed
+        {
             replace = replace_step(cluster, &mut next, &live_hosts, live, &retired, replaceable);
             if let Some(ReplaceEvent::Replaced { old, old_host, .. }) = &replace {
                 let old = Member {
@@ -2204,5 +2210,30 @@ mod tests {
         );
         assert!(!again.changed);
         assert_eq!(again.topology, first.topology);
+    }
+
+    #[test]
+    fn nothing_is_replaced_while_the_primary_has_failed_with_no_candidate() {
+        let (topo, cmds) = available();
+        let stored = retire(&cmds, "orders-1");
+        // The only other replica is on a dead host, so there is no candidate.
+        let live = [host("h1"), host("h4")];
+        let set = failed(&["orders-1"]);
+        let p = super::plan(
+            &spec(2, false),
+            &topo,
+            &replicas_at(100, 200),
+            &live,
+            &stored,
+            Some(6500),
+            &failed(&["orders-0"]),
+            &set,
+        );
+        assert!(matches!(
+            p.failover,
+            Some(FailoverEvent::NoCandidate { .. })
+        ));
+        assert_eq!(p.replace, None);
+        assert_eq!(p.topology.members, topo.members);
     }
 }
