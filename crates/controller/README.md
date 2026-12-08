@@ -327,7 +327,8 @@ primary reports `db_reachable: false`. It checks that the cluster becomes availa
 after about 10 to 20 s the topology is at epoch 2, `failing_over`, with the replica that has
 the most WAL as primary, that `/primary` still names the old primary and the commands are as
 above, and that once the candidate reports role `primary` at epoch 2 the phase is `available`
-and `/primary` names the candidate.
+and `/primary` names the candidate. It then checks that the retired old primary is replaced and
+`sync_names` lists the two replicas.
 
 ## Replacing members
 
