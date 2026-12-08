@@ -6,6 +6,7 @@ mod leader;
 mod plan;
 mod reconciler;
 mod store;
+mod stuck;
 
 use api::AppState;
 use config::Config;
@@ -50,6 +51,7 @@ async fn main() {
         client.clone(),
         cfg.port_range.clone(),
         leadership,
+        cfg.failover_warn_after,
     ));
 
     let listener = match tokio::net::TcpListener::bind(cfg.listen_addr).await {

@@ -22,6 +22,7 @@ use tracing::{info, warn};
 use crate::detect::{self, FailureTracker, MemberReport, PgProbe};
 use crate::leader::Leadership;
 use crate::plan::FailoverEvent;
+use crate::stuck::{self, FailoverClock};
 use crate::{plan, store};
 
 const TICK: Duration = Duration::from_secs(5);
@@ -37,6 +38,7 @@ pub async fn run(
     client: Client,
     port_range: RangeInclusive<u16>,
     mut leader: watch::Receiver<Option<Leadership>>,
+    failover_warn_after: Duration,
 ) {
     let mut tick = tokio::time::interval(TICK);
     // After a slow pass, wait a full tick again instead of running the missed ones at once.
@@ -46,6 +48,8 @@ pub async fn run(
     // `health` is this pass's verdict per cluster, kept for step 4 (failover) to read.
     let mut tracker = FailureTracker::default();
     let mut health: HashMap<ClusterId, Vec<MemberReport>> = HashMap::new();
+    // How long each cluster has been failing over, to warn about a stuck one.
+    let mut clock = FailoverClock::new(failover_warn_after);
 
     loop {
         if watch.is_none() {
@@ -83,6 +87,8 @@ pub async fn run(
             // with empty failure streaks, which only delays a failover by about FAIL_AFTER.
             tracker = FailureTracker::default();
             health.clear();
+            // Also reset, so a new leader counts a failover's wait from its own first pass.
+            clock = FailoverClock::new(failover_warn_after);
             continue;
         };
         reconcile_all(
@@ -92,6 +98,7 @@ pub async fn run(
             &PgProbe,
             &mut tracker,
             &mut health,
+            &mut clock,
         )
         .await;
     }
@@ -145,8 +152,10 @@ async fn reconcile_all(
     probe: &PgProbe,
     tracker: &mut FailureTracker,
     health: &mut HashMap<ClusterId, Vec<MemberReport>>,
+    clock: &mut FailoverClock,
 ) {
     health.clear();
+    let mut failing: HashSet<ClusterId> = HashSet::new();
     let mut watched: HashSet<InstanceId> = HashSet::new();
     let clusters = match store::list_clusters(client).await {
         Ok(c) => c,
@@ -250,6 +259,27 @@ async fn reconcile_all(
             health.insert(id.clone(), reports);
         }
 
+        // A cluster being deleted is no longer failing over, whatever its stored phase says.
+        let phase = if rec.spec.deleting {
+            ClusterPhase::Deleting
+        } else {
+            topo.phase
+        };
+        if phase == ClusterPhase::FailingOver {
+            failing.insert(id.clone());
+        }
+        if let Some(waited) = clock.observe(&id, phase, Instant::now()) {
+            let candidate = topo.primary.as_deref().unwrap_or("none");
+            warn!(
+                cluster = %id,
+                candidate,
+                epoch = topo.epoch,
+                waited_secs = waited.as_secs(),
+                candidate_status = %stuck::describe_candidate(&statuses, candidate),
+                "failover: still waiting for the candidate to become primary"
+            );
+        }
+
         let free_port = plan::lowest_free_port(port_range, &used_ports);
         if free_port.is_none() && topo.writer_port == 0 && !rec.spec.deleting {
             warn!(cluster = %id, range = ?port_range, "reconcile: no free writer port");
@@ -300,6 +330,7 @@ async fn reconcile_all(
     }
     // Drop streaks for instances that are gone or no longer watched.
     tracker.retain(&watched);
+    clock.retain(&failing);
 }
 
 /// Log a failover decision once it has been written.
