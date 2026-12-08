@@ -16,6 +16,7 @@ use minirds_agent::commands::run_command_loop;
 use minirds_agent::fence::run_fence_loop;
 use minirds_agent::heartbeat::{last_renewed_now, run_lease_loop};
 use minirds_agent::runtime::Runtime;
+use minirds_agent::selffence::run_self_fence_loop;
 use minirds_agent::status::{run_status_loop, seed_epoch_seen};
 use minirds_agent::sync::run_sync_loop;
 use tokio::sync::watch;
@@ -58,10 +59,11 @@ async fn main() -> Result<()> {
     let epoch_seen = Arc::new(Mutex::new(seen));
     let fenced = Arc::new(Mutex::new(Default::default()));
 
-    // 4. Start the six loops: "I'm alive", "here's what I see",
+    // 4. Start the seven loops: "I'm alive", "here's what I see",
     //    "do what the controller says", "lock stale primaries",
     //    "clear away leftovers from deleted clusters",
-    //    "keep each primary's sync setting right".
+    //    "keep each primary's sync setting right",
+    //    "lock my own primaries if I lose etcd".
     let (lease_tx, _lease_rx) = watch::channel(None);
     let last_renewed = last_renewed_now();
     let info = HostInfo {
@@ -81,6 +83,14 @@ async fn main() -> Result<()> {
         rt.clone(),
         host.clone(),
         epoch_seen.clone(),
+        fenced.clone(),
+    ));
+    let self_fence = tokio::spawn(run_self_fence_loop(
+        client.clone(),
+        rt.clone(),
+        host.clone(),
+        last_renewed,
+        epoch_seen.clone(),
         fenced,
     ));
     let sync = tokio::spawn(run_sync_loop(client.clone(), rt.clone(), host.clone()));
@@ -95,6 +105,7 @@ async fn main() -> Result<()> {
         r = fence => error!(?r, "fence loop stopped"),
         r = cleanup => error!(?r, "cleanup loop stopped"),
         r = sync => error!(?r, "sync loop stopped"),
+        r = self_fence => error!(?r, "self-fence loop stopped"),
         _ = shutdown_signal() => info!("shutting down"),
     }
     Ok(())
