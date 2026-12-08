@@ -5,6 +5,7 @@ pub mod commands;
 pub mod fence;
 pub mod heartbeat;
 pub mod pgconf;
+pub mod roles;
 pub mod runtime;
 pub mod selffence;
 pub mod status;
