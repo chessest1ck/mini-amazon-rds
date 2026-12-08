@@ -5,7 +5,12 @@
 //! containers are already running, so starting them changes nothing: the agent
 //! has to compare what the controller wants with what Postgres is, and fix it.
 
-use common::Role;
+use anyhow::Result;
+use common::pg;
+use common::{AgentCommand, CommandAction, Role, instance_addr};
+use tracing::{info, warn};
+
+use crate::pgconf::primary_conninfo;
 
 /// What has to change so that Postgres matches the controller's command.
 #[derive(Clone, Debug, PartialEq)]
@@ -45,6 +50,59 @@ pub fn conninfo_host(conninfo: &str) -> Option<&str> {
         .find_map(|part| part.strip_prefix("host="))
         .map(|h| h.trim_matches('\''))
         .filter(|h| !h.is_empty())
+}
+
+/// Make Postgres match a `Run` command: promote it or repoint it if needed.
+/// Safe to call every pass: when nothing differs, it only asks two questions.
+pub async fn fix_role(cmd: &AgentCommand) -> Result<()> {
+    let CommandAction::Run { role, upstream, .. } = &cmd.action else {
+        return Ok(());
+    };
+    // Postgres may still be starting up; we'll look again on the next pass.
+    let Ok(c) = pg::connect(&instance_addr(&cmd.instance)).await else {
+        return Ok(());
+    };
+    let in_recovery: bool = c.query_one("SELECT pg_is_in_recovery()", &[]).await?.get(0);
+    let conninfo: String = if in_recovery {
+        c.query_one("SHOW primary_conninfo", &[]).await?.get(0)
+    } else {
+        String::new()
+    };
+    match role_fix(*role, upstream.as_deref(), in_recovery, conninfo_host(&conninfo)) {
+        RoleFix::Nothing => {}
+        RoleFix::Promote => {
+            warn!(instance = %cmd.instance, epoch = cmd.epoch, "controller named me primary, promoting");
+            pg::promote(&c).await?;
+            info!(instance = %cmd.instance, "promoted to primary");
+        }
+        RoleFix::Repoint { upstream } => repoint(&cmd.instance, &upstream).await?,
+        RoleFix::NeedsRebuild => {
+            warn!(instance = %cmd.instance, "told to be a replica but I'm a primary; needs a rebuild, leaving it");
+        }
+    }
+    Ok(())
+}
+
+/// Make replica `me` stream from `upstream` instead.
+async fn repoint(me: &str, upstream: &str) -> Result<()> {
+    warn!(instance = %me, %upstream, "following the wrong primary, repointing");
+    // 1. Our replication slot on the new upstream, so it keeps the WAL we still
+    //    need. The old primary had one; the new one doesn't yet.
+    let slot = pg::slot_name(&me.to_string());
+    let up = pg::connect(&instance_addr(&upstream.to_string())).await?;
+    up.execute(
+        "SELECT pg_create_physical_replication_slot($1) \
+         WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = $1)",
+        &[&slot],
+    )
+    .await?;
+    // 2. Point the replica at it. A reload restarts its WAL receiver with the
+    //    new settings; no container restart needed.
+    let c = pg::connect(&instance_addr(&me.to_string())).await?;
+    pg::set_conf_and_reload(&c, "primary_slot_name", &slot).await?;
+    pg::set_conf_and_reload(&c, "primary_conninfo", &primary_conninfo(&upstream.to_string(), &me.to_string())).await?;
+    info!(instance = %me, %upstream, %slot, "repointed");
+    Ok(())
 }
 
 #[cfg(test)]
