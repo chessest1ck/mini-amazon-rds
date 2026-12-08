@@ -13,6 +13,9 @@ use std::time::Duration;
 ///   Defaults to the hostname (`HOSTNAME`), then to `controller`.
 /// - `MINIRDS_FAILOVER_WARN_AFTER`: seconds a cluster may stay in `failing_over` before the
 ///   controller starts warning about it. Defaults to 60. Must be at least 1.
+/// - `MINIRDS_REPLACE_AFTER`: seconds a member's host must be gone, or its database failed,
+///   before the controller replaces the member. Defaults to 300. Must be at least 1. A retired
+///   member is replaced at once, whatever this says.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub etcd_endpoints: Vec<String>,
@@ -20,6 +23,7 @@ pub struct Config {
     pub port_range: RangeInclusive<u16>,
     pub controller_id: String,
     pub failover_warn_after: Duration,
+    pub replace_after: Duration,
 }
 
 impl Config {
@@ -58,18 +62,8 @@ impl Config {
             .filter(|id| !id.is_empty())
             .unwrap_or_else(|| "controller".to_string());
 
-        let warn_raw = get("MINIRDS_FAILOVER_WARN_AFTER").unwrap_or_else(|| "60".to_string());
-        let failover_warn_after = warn_raw
-            .trim()
-            .parse::<u64>()
-            .ok()
-            .filter(|secs| *secs > 0)
-            .map(Duration::from_secs)
-            .ok_or_else(|| {
-                format!(
-                    "MINIRDS_FAILOVER_WARN_AFTER={warn_raw:?} is not a number of seconds above 0"
-                )
-            })?;
+        let failover_warn_after = seconds(&get, "MINIRDS_FAILOVER_WARN_AFTER", 60)?;
+        let replace_after = seconds(&get, "MINIRDS_REPLACE_AFTER", 300)?;
 
         Ok(Self {
             etcd_endpoints,
@@ -77,8 +71,24 @@ impl Config {
             port_range,
             controller_id,
             failover_warn_after,
+            replace_after,
         })
     }
+}
+
+/// A whole number of seconds, at least 1, from the variable `name` (or `default` when unset).
+fn seconds(
+    get: &impl Fn(&str) -> Option<String>,
+    name: &str,
+    default: u64,
+) -> Result<Duration, String> {
+    let raw = get(name).unwrap_or_else(|| default.to_string());
+    raw.trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|secs| *secs > 0)
+        .map(Duration::from_secs)
+        .ok_or_else(|| format!("{name}={raw:?} is not a number of seconds above 0"))
 }
 
 /// Parse `first-last`. Port 0 is not allowed, because the topology uses 0 for "unassigned".
@@ -110,6 +120,21 @@ mod tests {
         assert_eq!(cfg.port_range, 6500..=6599);
         assert_eq!(cfg.controller_id, "controller");
         assert_eq!(cfg.failover_warn_after, Duration::from_secs(60));
+        assert_eq!(cfg.replace_after, Duration::from_secs(300));
+    }
+
+    #[test]
+    fn parses_the_replace_time() {
+        let cfg = Config::from_lookup(env(&[("MINIRDS_REPLACE_AFTER", " 10 ")])).unwrap();
+        assert_eq!(cfg.replace_after, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn rejects_a_bad_replace_time() {
+        for bad in ["", "0", "-1", "1.5", "later"] {
+            let err = Config::from_lookup(env(&[("MINIRDS_REPLACE_AFTER", bad)])).unwrap_err();
+            assert!(err.contains("MINIRDS_REPLACE_AFTER"), "{bad:?}");
+        }
     }
 
     #[test]
