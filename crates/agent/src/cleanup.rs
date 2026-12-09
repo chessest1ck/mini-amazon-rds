@@ -20,7 +20,7 @@ use tracing::{info, warn};
 
 use crate::commands::list_commands;
 use crate::runtime::Runtime;
-use crate::status::cluster_of_instance;
+use crate::status::{EpochSeen, cluster_of_instance};
 
 /// How long a container must look orphaned before we remove it.
 pub const GRACE: Duration = Duration::from_secs(30);
@@ -51,12 +51,12 @@ pub fn orphans_to_remove(
 
 /// Check every 5 s, forever. A failed round is logged and does not count
 /// towards anyone's 30 s.
-pub async fn run_cleanup_loop(mut client: Client, rt: Runtime, host: HostId) {
+pub async fn run_cleanup_loop(mut client: Client, rt: Runtime, host: HostId, epoch_seen: EpochSeen) {
     let mut first_seen = HashMap::new();
     let mut tick = tokio::time::interval(CHECK_EVERY);
     loop {
         tick.tick().await;
-        if let Err(e) = cleanup_once(&mut client, &rt, &host, &mut first_seen).await {
+        if let Err(e) = cleanup_once(&mut client, &rt, &host, &epoch_seen, &mut first_seen).await {
             warn!(%host, error = %e, "orphan check failed");
             first_seen.clear();
         }
@@ -68,6 +68,7 @@ async fn cleanup_once(
     client: &mut Client,
     rt: &Runtime,
     host: &HostId,
+    epoch_seen: &EpochSeen,
     first_seen: &mut HashMap<InstanceId, Instant>,
 ) -> Result<()> {
     let wanted: HashSet<InstanceId> = list_commands(client, host)
@@ -93,6 +94,10 @@ async fn cleanup_once(
     for instance in orphans_to_remove(&orphaned_now, first_seen, Instant::now(), GRACE) {
         warn!(%instance, "leftover from a deleted cluster, removing it and its volume");
         rt.remove(&instance, true).await?;
+        // Forget the epoch it had seen, like Destroy does. Otherwise a new
+        // cluster with the same name (starting again at epoch 1) would report
+        // the old, higher epoch and never become available.
+        epoch_seen.lock().unwrap().remove(&instance);
         if let Some(cluster) = cluster_of_instance(&instance) {
             client.delete(keys::status(cluster, &instance), None).await?;
         }

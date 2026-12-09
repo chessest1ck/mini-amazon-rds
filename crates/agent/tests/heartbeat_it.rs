@@ -12,10 +12,13 @@ use etcd_client::Client;
 use minirds_agent::heartbeat::{last_renewed_now, run_lease_loop};
 use tokio::sync::watch;
 
-async fn etcd() -> Client {
+fn endpoints() -> Vec<String> {
     let url = std::env::var("MINIRDS_ETCD").unwrap_or_else(|_| "http://127.0.0.1:2379".into());
-    let endpoints: Vec<String> = url.split(',').map(|s| s.trim().to_string()).collect();
-    Client::connect(endpoints, None).await.unwrap()
+    url.split(',').map(|s| s.trim().to_string()).collect()
+}
+
+async fn etcd() -> Client {
+    Client::connect(endpoints(), None).await.unwrap()
 }
 
 async fn key_exists(c: &mut Client, key: &str) -> bool {
@@ -39,7 +42,7 @@ async fn host_key_disappears_after_agent_stops() {
 
     // Start the lease loop, like the agent does.
     let (tx, mut rx) = watch::channel(None);
-    let task = tokio::spawn(run_lease_loop(etcd().await, host.clone(), tx, last_renewed_now()));
+    let task = tokio::spawn(run_lease_loop(endpoints(), host.clone(), tx, last_renewed_now()));
 
     // Within 2 s we hold a lease and the key is there.
     tokio::time::timeout(Duration::from_secs(2), rx.wait_for(|l| l.is_some()))

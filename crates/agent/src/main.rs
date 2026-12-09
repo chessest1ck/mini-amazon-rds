@@ -6,15 +6,13 @@
 //! - MINIRDS_ETCD       comma-separated etcd endpoints (default http://127.0.0.1:2379)
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use anyhow::{Context, Result};
 use common::HostInfo;
-use etcd_client::Client;
 use minirds_agent::cleanup::run_cleanup_loop;
 use minirds_agent::commands::run_command_loop;
 use minirds_agent::fence::run_fence_loop;
-use minirds_agent::heartbeat::{last_renewed_now, run_lease_loop};
+use minirds_agent::heartbeat::{connect_etcd, last_renewed_now, run_lease_loop};
 use minirds_agent::runtime::Runtime;
 use minirds_agent::selffence::{find_locked_primaries, run_self_fence_loop};
 use minirds_agent::status::{run_status_loop, seed_epoch_seen};
@@ -80,7 +78,7 @@ async fn main() -> Result<()> {
         host: host.clone(),
         agent_url,
     };
-    let lease = tokio::spawn(run_lease_loop(client.clone(), info, lease_tx, last_renewed.clone()));
+    let lease = tokio::spawn(run_lease_loop(endpoints.clone(), info, lease_tx, last_renewed.clone()));
     let status = tokio::spawn(run_status_loop(
         client.clone(),
         rt.clone(),
@@ -105,7 +103,7 @@ async fn main() -> Result<()> {
         locked,
     ));
     let sync = tokio::spawn(run_sync_loop(client.clone(), rt.clone(), host.clone()));
-    let cleanup = tokio::spawn(run_cleanup_loop(client.clone(), rt.clone(), host.clone()));
+    let cleanup = tokio::spawn(run_cleanup_loop(client.clone(), rt.clone(), host.clone(), epoch_seen.clone()));
     let commands = tokio::spawn(run_command_loop(client, rt, host, epoch_seen));
 
     // 5. Run until a loop stops (it shouldn't) or someone presses Ctrl+C / docker stop.
@@ -120,18 +118,6 @@ async fn main() -> Result<()> {
         _ = shutdown_signal() => info!("shutting down"),
     }
     Ok(())
-}
-
-async fn connect_etcd(endpoints: &[String]) -> Client {
-    loop {
-        match Client::connect(endpoints, None).await {
-            Ok(c) => return c,
-            Err(e) => {
-                warn!(error = %e, "etcd not reachable yet, retrying in 1 s");
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        }
-    }
 }
 
 /// Ctrl+C, or SIGTERM (what `docker stop` sends).
