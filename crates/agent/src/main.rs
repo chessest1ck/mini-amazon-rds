@@ -16,7 +16,7 @@ use minirds_agent::commands::run_command_loop;
 use minirds_agent::fence::run_fence_loop;
 use minirds_agent::heartbeat::{last_renewed_now, run_lease_loop};
 use minirds_agent::runtime::Runtime;
-use minirds_agent::selffence::run_self_fence_loop;
+use minirds_agent::selffence::{find_locked_primaries, run_self_fence_loop};
 use minirds_agent::status::{run_status_loop, seed_epoch_seen};
 use minirds_agent::sync::run_sync_loop;
 use tokio::sync::watch;
@@ -57,7 +57,17 @@ async fn main() -> Result<()> {
         }
     };
     let epoch_seen = Arc::new(Mutex::new(seen));
-    let fenced = Arc::new(Mutex::new(Default::default()));
+    // Primaries that are still read-only from before this agent restarted.
+    // They start out as "locked by me", so the self-fence loop unlocks the ones
+    // that are still the rightful primary, and the rest stay locked.
+    let locked = match find_locked_primaries(&rt, &host).await {
+        Ok(locked) => locked,
+        Err(e) => {
+            warn!(error = %e, "could not check for read-only primaries at startup");
+            Default::default()
+        }
+    };
+    let fenced = Arc::new(Mutex::new(locked.clone()));
 
     // 4. Start the seven loops: "I'm alive", "here's what I see",
     //    "do what the controller says", "lock stale primaries",
@@ -92,6 +102,7 @@ async fn main() -> Result<()> {
         last_renewed,
         epoch_seen.clone(),
         fenced,
+        locked,
     ));
     let sync = tokio::spawn(run_sync_loop(client.clone(), rt.clone(), host.clone()));
     let cleanup = tokio::spawn(run_cleanup_loop(client.clone(), rt.clone(), host.clone()));

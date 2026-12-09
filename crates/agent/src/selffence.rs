@@ -42,10 +42,48 @@ pub fn may_unfence(me: &InstanceId, epoch_seen: u64, topo: &Topology) -> bool {
     topo.primary.as_deref() == Some(me.as_str()) && epoch_seen >= topo.epoch
 }
 
+/// Is this a primary that is locked (read-only)? `read_only` is what
+/// `SHOW default_transaction_read_only` says. Pure, so it is easy to test.
+pub fn is_locked_primary(in_recovery: bool, read_only: &str) -> bool {
+    !in_recovery && read_only == "on"
+}
+
+/// On startup: find the local primaries that are already read-only.
+///
+/// The lock lives in Postgres (ALTER SYSTEM writes it to disk), but the
+/// agent's list of what it locked lives in memory. After an agent restart the
+/// list is empty while the databases are still locked, so we read the lock
+/// back from Postgres. An instance we can't reach yet is skipped.
+pub async fn find_locked_primaries(rt: &Runtime, host: &HostId) -> Result<HashSet<InstanceId>> {
+    let mut locked = HashSet::new();
+    for (instance, running) in rt.list_local(host).await? {
+        if !running {
+            continue;
+        }
+        let check = async {
+            let c = pg::connect(&instance_addr(&instance)).await?;
+            let in_recovery: bool = c.query_one("SELECT pg_is_in_recovery()", &[]).await?.get(0);
+            let read_only: String =
+                c.query_one("SHOW default_transaction_read_only", &[]).await?.get(0);
+            anyhow::Ok(is_locked_primary(in_recovery, &read_only))
+        };
+        match check.await {
+            Ok(true) => {
+                info!(%instance, "found my primary still read-only from before the restart");
+                locked.insert(instance);
+            }
+            Ok(false) => {}
+            Err(e) => warn!(%instance, error = %e, "could not check whether it is read-only"),
+        }
+    }
+    Ok(locked)
+}
+
 /// Check every second, forever.
 /// `fenced` is shared with the status loop (reports "fenced") and the fence
 /// loop (skips what is already locked). `self_fenced` is only ours: the
-/// instances *this* loop locked, the only ones it may unlock again.
+/// instances *this* loop locked, the only ones it may unlock again. It starts
+/// as `already_locked`: what find_locked_primaries found at startup.
 pub async fn run_self_fence_loop(
     mut client: Client,
     rt: Runtime,
@@ -53,8 +91,9 @@ pub async fn run_self_fence_loop(
     last_renewed: LastRenewed,
     epoch_seen: EpochSeen,
     fenced: Fenced,
+    already_locked: HashSet<InstanceId>,
 ) {
-    let mut self_fenced: HashSet<InstanceId> = HashSet::new();
+    let mut self_fenced: HashSet<InstanceId> = already_locked;
     let mut tick = tokio::time::interval(CHECK_EVERY);
     loop {
         tick.tick().await;
@@ -170,5 +209,18 @@ mod tests {
         assert!(!may_unfence(&"orders-0".into(), 1, &topo(None, 2)));
         // Named primary, but for an epoch we never heard about.
         assert!(!may_unfence(&"orders-0".into(), 1, &topo(Some("orders-0"), 2)));
+    }
+
+    #[test]
+    fn a_read_only_primary_is_locked() {
+        assert!(is_locked_primary(false, "on"));
+    }
+
+    #[test]
+    fn a_writable_primary_or_a_replica_is_not_locked() {
+        assert!(!is_locked_primary(false, "off"));
+        // A replica is read-only anyway; that isn't our lock.
+        assert!(!is_locked_primary(true, "on"));
+        assert!(!is_locked_primary(true, "off"));
     }
 }
