@@ -18,9 +18,9 @@ use common::health::{DateTime, Utc};
 use common::{HostId, InstanceId, InstanceStatus, Member, MemberHealth, instance_addr};
 use tracing::warn;
 
-/// A status this old or older is stale. The agent reports every 1 s and holds a 5 s lease.
-/// TODO(friend-b): keep in step with `REPORT_EVERY` and `LEASE_TTL_SECS` in the agent.
-pub const STALE_AFTER: Duration = Duration::from_secs(5);
+/// A status this old or older is stale. Comes from `common::timing`, which also sets how
+/// often the agent reports and how long its host lease lives, so the two stay in step.
+pub const STALE_AFTER: Duration = common::timing::STATUS_STALE_AFTER;
 
 /// The fewest passes in a row a member must be unreachable before it can be `Failed`.
 /// This stops two observations far apart, with nothing checked in between, from being enough.
