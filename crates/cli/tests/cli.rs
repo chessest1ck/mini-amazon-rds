@@ -234,3 +234,152 @@ async fn delete_calls_delete() {
         .success()
         .stdout("deleting orders\n");
 }
+
+#[tokio::test]
+async fn backup_posts_and_prints_time() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/clusters/orders/backups"))
+        .respond_with(
+            ResponseTemplate::new(202)
+                .set_body_json(json!({"requested_at": "2026-12-09T10:00:00Z"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    run(&server.uri(), &["backup", "orders"])
+        .await
+        .success()
+        .stdout("backup requested for orders at 2026-12-09T10:00:00Z\n");
+}
+
+#[tokio::test]
+async fn backups_prints_rows_oldest_first() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/clusters/orders/backups"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"name": "base_1", "finish_time": "2026-12-09T08:00:00Z"},
+            {"name": "base_22", "finish_time": "2026-12-09T09:30:00Z"},
+        ])))
+        .mount(&server)
+        .await;
+    run(&server.uri(), &["backups", "orders"])
+        .await
+        .success()
+        .stdout(
+            "NAME     FINISHED\n\
+         base_1   2026-12-09T08:00:00Z\n\
+         base_22  2026-12-09T09:30:00Z\n",
+        );
+}
+
+#[tokio::test]
+async fn backups_empty_prints_header_only() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/clusters/orders/backups"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&server)
+        .await;
+    run(&server.uri(), &["backups", "orders"])
+        .await
+        .success()
+        .stdout("NAME  FINISHED\n");
+}
+
+#[tokio::test]
+async fn restore_sends_target_time() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/clusters"))
+        .and(body_json(json!({
+            "name": "copy", "replicas": 1, "mode": "sync",
+            "restore": {"from_cluster": "orders", "target_time": "2026-12-09T03:00:00Z"}
+        })))
+        .respond_with(ResponseTemplate::new(202).set_body_json(view(
+            "copy",
+            json!("creating"),
+            Value::Null,
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    run(
+        &server.uri(),
+        &[
+            "restore",
+            "copy",
+            "--from",
+            "orders",
+            "--at",
+            "2026-12-09T10:00:00+07:00",
+            "--replicas",
+            "1",
+            "--sync",
+        ],
+    )
+    .await
+    .success()
+    .stdout("restoring copy from orders (to 2026-12-09T03:00:00Z) (phase creating)\n");
+}
+
+#[tokio::test]
+async fn restore_without_at_sends_null_target() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/clusters"))
+        .and(body_json(json!({
+            "name": "copy", "replicas": 2, "mode": "async",
+            "restore": {"from_cluster": "orders", "target_time": null}
+        })))
+        .respond_with(ResponseTemplate::new(202).set_body_json(view(
+            "copy",
+            json!("creating"),
+            Value::Null,
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    run(&server.uri(), &["restore", "copy", "--from", "orders"])
+        .await
+        .success()
+        .stdout("restoring copy from orders (to latest) (phase creating)\n");
+}
+
+#[tokio::test]
+async fn restore_bad_at_sends_nothing() {
+    let server = MockServer::start().await;
+    run(
+        &server.uri(),
+        &["restore", "copy", "--from", "orders", "--at", "yesterday"],
+    )
+    .await
+    .code(1)
+    .stderr(predicate::str::contains("invalid --at"));
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn restore_from_itself_sends_nothing() {
+    let server = MockServer::start().await;
+    run(&server.uri(), &["restore", "orders", "--from", "orders"])
+        .await
+        .code(1)
+        .stderr(predicate::str::contains("from itself"));
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn backup_404_exits_1() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/clusters/orders/backups"))
+        .respond_with(ResponseTemplate::new(404).set_body_string("cluster not found"))
+        .mount(&server)
+        .await;
+    run(&server.uri(), &["backup", "orders"])
+        .await
+        .code(1)
+        .stderr("error: HTTP 404: cluster not found\n");
+}

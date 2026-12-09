@@ -1,6 +1,7 @@
 //! `minirds`: command-line client for the Mini-RDS controller REST API.
 
 use anyhow::{Context, Result, bail};
+use chrono::{DateTime, SecondsFormat, Utc};
 use clap::{Parser, Subcommand};
 use common::valid_cluster_id;
 use reqwest::blocking::Client;
@@ -44,6 +45,40 @@ enum Cmd {
     Get { name: String },
     /// Delete a cluster.
     Delete { name: String },
+    /// Request an immediate backup of a cluster.
+    Backup { name: String },
+    /// List a cluster's backups, oldest first.
+    Backups { name: String },
+    /// Create a new cluster from another cluster's backups.
+    Restore {
+        /// Name of the new cluster.
+        name: String,
+        /// Cluster to restore from.
+        #[arg(long = "from")]
+        from: String,
+        /// Restore to this point in time (RFC3339); default: latest.
+        #[arg(long)]
+        at: Option<String>,
+        /// Number of standby replicas.
+        #[arg(long, default_value_t = 2)]
+        replicas: u32,
+        /// Synchronous replication (default: async).
+        #[arg(long)]
+        sync: bool,
+    },
+}
+
+/// One entry of a cluster's backup list.
+#[derive(Debug, Deserialize)]
+struct BackupView {
+    name: String,
+    finish_time: String,
+}
+
+/// The reply to a backup request.
+#[derive(Debug, Deserialize)]
+struct BackupRequested {
+    requested_at: String,
 }
 
 /// The fields of the controller's cluster view that the CLI shows. `phase` stays a
@@ -163,6 +198,14 @@ fn view_text(v: &ClusterView) -> String {
     )
 }
 
+fn backups_table(backups: &[BackupView]) -> String {
+    let mut rows = vec![["NAME", "FINISHED"].map(String::from).to_vec()];
+    for b in backups {
+        rows.push(vec![b.name.clone(), b.finish_time.clone()]);
+    }
+    table(&rows)
+}
+
 fn run(cli: Cli) -> Result<String> {
     let api = Api {
         base: cli.api.trim_end_matches('/').to_string(),
@@ -195,6 +238,53 @@ fn run(cli: Cli) -> Result<String> {
             check_name(&name)?;
             api.call(api.http.delete(api.url(&format!("/clusters/{name}"))))?;
             format!("deleting {name}\n")
+        }
+        Cmd::Backup { name } => {
+            check_name(&name)?;
+            let text = api.call(api.http.post(api.url(&format!("/clusters/{name}/backups"))))?;
+            let r: BackupRequested = parse(&text, "the backup request")?;
+            format!("backup requested for {name} at {}\n", r.requested_at)
+        }
+        Cmd::Backups { name } => {
+            check_name(&name)?;
+            let text = api.call(api.http.get(api.url(&format!("/clusters/{name}/backups"))))?;
+            backups_table(&parse::<Vec<BackupView>>(&text, "the backup list")?)
+        }
+        Cmd::Restore {
+            name,
+            from,
+            at,
+            replicas,
+            sync,
+        } => {
+            check_name(&name)?;
+            check_name(&from)?;
+            if from == name {
+                bail!("cannot restore {name:?} from itself");
+            }
+            let target: Option<String> = at
+                .map(|s| {
+                    DateTime::parse_from_rfc3339(&s)
+                        .map(|t| {
+                            t.with_timezone(&Utc)
+                                .to_rfc3339_opts(SecondsFormat::AutoSi, true)
+                        })
+                        .with_context(|| format!("invalid --at {s:?}: expected RFC3339"))
+                })
+                .transpose()?;
+            let mode = if sync { "sync" } else { "async" };
+            let body = json!({
+                "name": name, "replicas": replicas, "mode": mode,
+                "restore": {"from_cluster": from, "target_time": target},
+            });
+            let text = api.call(api.http.post(api.url("/clusters")).json(&body))?;
+            let v: ClusterView = parse(&text, "the restored cluster")?;
+            format!(
+                "restoring {} from {from} (to {}) (phase {})\n",
+                v.name,
+                target.as_deref().unwrap_or("latest"),
+                v.phase()
+            )
         }
     })
 }
