@@ -7,6 +7,7 @@ Command-line client for the controller API. The controller URL comes from `--api
 minirds create <name> [--replicas N] [--sync]   # N standbys, default 2; async unless --sync
 minirds list
 minirds get <name>                              # alias: status
+minirds scale <name> --replicas N               # change the number of standbys (0 to 4)
 minirds delete <name>
 minirds backup <name>                           # request an immediate backup
 minirds backups <name>                          # list backups, oldest first

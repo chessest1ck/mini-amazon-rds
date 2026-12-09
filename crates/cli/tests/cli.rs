@@ -383,3 +383,44 @@ async fn backup_404_exits_1() {
         .code(1)
         .stderr("error: HTTP 404: cluster not found\n");
 }
+
+#[tokio::test]
+async fn scale_sends_patch() {
+    let server = MockServer::start().await;
+    let mut v = view("orders", json!("available"), json!(6500));
+    v["replicas"] = json!(3);
+    Mock::given(method("PATCH"))
+        .and(path("/clusters/orders"))
+        .and(body_json(json!({"replicas": 3})))
+        .respond_with(ResponseTemplate::new(202).set_body_json(v))
+        .expect(1)
+        .mount(&server)
+        .await;
+    run(&server.uri(), &["scale", "orders", "--replicas", "3"])
+        .await
+        .success()
+        .stdout("scaling orders to 3 replicas (phase available)\n");
+}
+
+#[tokio::test]
+async fn scale_409_exits_1() {
+    let server = MockServer::start().await;
+    Mock::given(method("PATCH"))
+        .and(path("/clusters/orders"))
+        .respond_with(ResponseTemplate::new(409).set_body_json(
+            json!({"error": "cluster is still being created; wait until available"}),
+        ))
+        .mount(&server)
+        .await;
+    run(&server.uri(), &["scale", "orders", "--replicas", "1"])
+        .await
+        .code(1)
+        .stderr(predicate::str::contains("error: HTTP 409:"))
+        .stderr(predicate::str::contains("wait until available"));
+    // The name is checked locally.
+    run(&server.uri(), &["scale", "Bad_Name", "--replicas", "1"])
+        .await
+        .code(1)
+        .stderr(predicate::str::contains("invalid cluster name"));
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}

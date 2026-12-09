@@ -43,6 +43,13 @@ enum Cmd {
     /// Show one cluster.
     #[command(alias = "status")]
     Get { name: String },
+    /// Change a cluster's number of standby replicas.
+    Scale {
+        name: String,
+        /// New number of standby replicas.
+        #[arg(long)]
+        replicas: u32,
+    },
     /// Delete a cluster.
     Delete { name: String },
     /// Request an immediate backup of a cluster.
@@ -233,6 +240,22 @@ fn run(cli: Cli) -> Result<String> {
             check_name(&name)?;
             let text = api.call(api.http.get(api.url(&format!("/clusters/{name}"))))?;
             view_text(&parse(&text, "the cluster")?)
+        }
+        Cmd::Scale { name, replicas } => {
+            check_name(&name)?;
+            let body = json!({"replicas": replicas});
+            let text = api.call(
+                api.http
+                    .patch(api.url(&format!("/clusters/{name}")))
+                    .json(&body),
+            )?;
+            let v: ClusterView = parse(&text, "the scaled cluster")?;
+            format!(
+                "scaling {} to {} replicas (phase {})\n",
+                v.name,
+                v.replicas,
+                v.phase()
+            )
         }
         Cmd::Delete { name } => {
             check_name(&name)?;
