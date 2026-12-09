@@ -494,4 +494,22 @@ mod tests {
         // No matching status, lease live, database answers.
         assert_eq!(health_of(&r, "orders-1"), MemberHealth::Suspect);
     }
+
+    #[test]
+    fn a_member_with_no_status_yet_is_failed_after_fail_after() {
+        // A replica that was just placed has no status and no database while it copies its
+        // data. Detection alone calls that Failed once FAIL_AFTER has passed, so it gives a
+        // new member no grace. `replace::ReplaceTracker` does: it will not replace a member
+        // that was never healthy for `replace::STARTUP_GRACE`.
+        let mut tracker = FailureTracker::default();
+        let t0 = Instant::now();
+        let now = at("2026-01-01T00:00:30Z");
+        let verdict = |tracker: &mut FailureTracker, secs: u64| {
+            let raw = classify(true, None, now, Some(false));
+            tracker.observe("orders-3", raw, t0 + Duration::from_secs(secs))
+        };
+        assert_eq!(verdict(&mut tracker, 0), MemberHealth::Unreachable);
+        assert_eq!(verdict(&mut tracker, 5), MemberHealth::Unreachable);
+        assert_eq!(verdict(&mut tracker, 10), MemberHealth::Failed);
+    }
 }

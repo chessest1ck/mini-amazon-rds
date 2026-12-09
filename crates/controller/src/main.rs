@@ -5,6 +5,7 @@ mod etcd;
 mod leader;
 mod plan;
 mod reconciler;
+mod replace;
 mod store;
 mod stuck;
 
@@ -33,6 +34,7 @@ async fn main() {
         listen = %cfg.listen_addr,
         ports = ?cfg.port_range,
         id = %cfg.controller_id,
+        replace_after = ?cfg.replace_after,
         "starting controller"
     );
 
@@ -52,6 +54,7 @@ async fn main() {
         cfg.port_range.clone(),
         leadership,
         cfg.failover_warn_after,
+        cfg.replace_after,
     ));
 
     let listener = match tokio::net::TcpListener::bind(cfg.listen_addr).await {

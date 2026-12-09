@@ -152,13 +152,17 @@ wait_until 30 "the cluster becomes available again" cluster_available
 wait_until 10 "/primary names the new primary" has orders-2 primary_key
 has '"epoch":2' topology || fail "the epoch should still be 2"
 
-# 4. It settles. The old primary is still failed, but it is not the primary, so nothing happens.
+# 4. It settles. Once the failover is confirmed the retired old primary is replaced (see
+# replace-test.sh), here by orders-3 on the host it freed. Nothing else happens.
+wait_until 40 "the retired old primary is replaced" has '"instance":"orders-3"' topology
 sleep 12
 has '"epoch":2' topology || fail "the epoch changed again"
 has '"phase":"available"' topology || fail "the phase should stay available"
-has '"sync_names":["orders-1"]' topology || fail "sync_names changed after the failover"
-has '"action":"stop"' command_of h1 orders-0 || fail "the old primary must stay stopped"
+has '"instance":"orders-0"' topology && fail "the old primary should have left the members"
+has '"sync_names":["orders-1","orders-3"]' topology ||
+  fail "sync_names should list the two replicas, not the removed old primary"
+has '"action":"destroy"' command_of h1 orders-0 || fail "the old primary must be destroyed"
 [ "$(primary_key)" = "orders-2" ] || fail "/primary changed again"
-echo "ok: stable after the failover, and the old primary stays stopped"
+echo "ok: stable after the failover, and the old primary was replaced"
 
 echo "PASS"
