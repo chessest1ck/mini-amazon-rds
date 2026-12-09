@@ -105,7 +105,7 @@ async fn main() -> Result<()> {
         locked,
     ));
     let sync = tokio::spawn(run_sync_loop(client.clone(), rt.clone(), host.clone()));
-    let cleanup = tokio::spawn(run_cleanup_loop(client.clone(), rt.clone(), host.clone()));
+    let cleanup = tokio::spawn(run_cleanup_loop(client.clone(), rt.clone(), host.clone(), epoch_seen.clone()));
     let commands = tokio::spawn(run_command_loop(client, rt, host, epoch_seen));
 
     // 5. Run until a loop stops (it shouldn't) or someone presses Ctrl+C / docker stop.
