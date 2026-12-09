@@ -8,10 +8,11 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use common::{HostInfo, keys};
-use etcd_client::{Client, PutOptions};
+use etcd_client::{Client, ConnectOptions, PutOptions};
 use tokio::sync::watch;
+use tokio::time::timeout;
 use tracing::{info, warn};
 
 /// How long the key lives without a renewal. Shared with the controller.
@@ -20,6 +21,10 @@ pub const LEASE_TTL_SECS: i64 = common::timing::HOST_LEASE_TTL_SECS;
 pub const KEEPALIVE_EVERY: Duration = Duration::from_millis(1500);
 /// Give up on one renewal attempt after this long (etcd unreachable).
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Give up on connecting, getting a lease or putting the host key after this
+/// long. Without it, a call made while the network is cut can wait forever on
+/// a dead connection, and the agent never registers again.
+const CALL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// When etcd last confirmed our lease (a grant or a renewal). Self-fencing
 /// reads it: if it gets too old, this host is probably cut off from etcd.
@@ -31,15 +36,39 @@ pub fn last_renewed_now() -> LastRenewed {
     Arc::new(Mutex::new(Instant::now()))
 }
 
+/// Connect to etcd, retrying every second until it works.
+pub async fn connect_etcd(endpoints: &[String]) -> Client {
+    loop {
+        // Keep-alive pings notice a dead connection (e.g. a network cut) within
+        // about 4 s, so calls on it fail instead of waiting forever. The
+        // timeouts make sure connecting itself can't hang either.
+        let options = ConnectOptions::new()
+            .with_connect_timeout(CALL_TIMEOUT)
+            .with_keep_alive(Duration::from_secs(2), Duration::from_secs(2))
+            .with_keep_alive_while_idle(true);
+        match timeout(CALL_TIMEOUT, Client::connect(endpoints, Some(options))).await {
+            Ok(Ok(c)) => return c,
+            Ok(Err(e)) => warn!(error = %e, "etcd not reachable yet, retrying in 1 s"),
+            Err(_) => warn!("connecting to etcd timed out, retrying in 1 s"),
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 /// Keep the host key alive forever. Publishes the current lease id on `lease_tx`
 /// (None while we don't hold one) so the status loop can use the same lease.
+///
+/// The lease loop has its own etcd connection, and makes a brand-new one every
+/// time it loses the lease. So whatever state a network cut left the old
+/// connection in, the next attempt starts on a clean line.
 pub async fn run_lease_loop(
-    mut client: Client,
+    endpoints: Vec<String>,
     host: HostInfo,
     lease_tx: watch::Sender<Option<i64>>,
     last_renewed: LastRenewed,
 ) {
     loop {
+        let mut client = connect_etcd(&endpoints).await;
         if let Err(e) = hold_lease(&mut client, &host, &lease_tx, &last_renewed).await {
             warn!(host = %host.host, error = %e, "lost the host lease, getting a new one");
         }
@@ -56,26 +85,32 @@ async fn hold_lease(
     last_renewed: &LastRenewed,
 ) -> Result<()> {
     // 1. Feed the parking meter: a lease that lives 5 s unless renewed.
-    let lease = client.lease_grant(LEASE_TTL_SECS, None).await?.id();
+    let lease = timeout(CALL_TIMEOUT, client.lease_grant(LEASE_TTL_SECS, None))
+        .await
+        .map_err(|_| anyhow!("getting a lease timed out"))??
+        .id();
 
     // 2. Put "I'm alive" with that lease. The key dies with the lease.
     let value = serde_json::to_vec(host)?;
-    client
-        .put(
-            keys::host(&host.host),
-            value,
-            Some(PutOptions::new().with_lease(lease)),
-        )
-        .await?;
+    let put = client.put(
+        keys::host(&host.host),
+        value,
+        Some(PutOptions::new().with_lease(lease)),
+    );
+    timeout(CALL_TIMEOUT, put)
+        .await
+        .map_err(|_| anyhow!("putting the host key timed out"))??;
     lease_tx.send_replace(Some(lease));
     *last_renewed.lock().unwrap() = Instant::now();
     info!(host = %host.host, lease, "registered host");
 
     // 3. Renew every 1.5 s. etcd answers with the time left; 0 means it already expired.
-    let (mut keeper, mut answers) = client.lease_keep_alive(lease).await?;
+    let (mut keeper, mut answers) = timeout(CALL_TIMEOUT, client.lease_keep_alive(lease))
+        .await
+        .map_err(|_| anyhow!("starting lease renewals timed out"))??;
     loop {
         tokio::time::sleep(KEEPALIVE_EVERY).await;
-        let renewed = tokio::time::timeout(KEEPALIVE_TIMEOUT, async {
+        let renewed = timeout(KEEPALIVE_TIMEOUT, async {
             keeper.keep_alive().await?;
             anyhow::Ok(answers.message().await?)
         })
