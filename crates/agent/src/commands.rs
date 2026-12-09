@@ -214,6 +214,7 @@ mod tests {
             role,
             upstream: upstream.map(String::from),
             mode: ReplicationMode::Async,
+            restore: None,
         }
     }
 

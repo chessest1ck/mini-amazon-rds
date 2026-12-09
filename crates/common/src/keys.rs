@@ -63,6 +63,14 @@ pub fn status(c: &str, i: &str) -> String {
 pub fn status_prefix(c: &str) -> String {
     format!("{}status/", cluster_prefix(c))
 }
+/// JSON `Vec<BackupInfo>`, newest last. Written by the primary's agent.
+pub fn backups(c: &str) -> String {
+    format!("{}backups", cluster_prefix(c))
+}
+/// JSON `BackupRequest`. Written by the API, read by the primary's agent.
+pub fn backup_request(c: &str) -> String {
+    format!("{}backup_request", cluster_prefix(c))
+}
 pub fn workflow(id: &str) -> String {
     format!("{WORKFLOWS_PREFIX}{id}")
 }
@@ -133,6 +141,15 @@ mod tests {
         for other in ["/minirds/clusters/zzz", "/minirds/clusters/c/x/y", "/minirds/clusters/c/status/a/b", LEADER] {
             assert_eq!(parse_cluster_key(other), None, "{other}");
         }
+    }
+
+    #[test]
+    fn backup_keys_are_not_parsed_as_cluster_keys() {
+        assert_eq!(backups("orders"), "/minirds/clusters/orders/backups");
+        assert_eq!(backup_request("orders"), "/minirds/clusters/orders/backup_request");
+        assert_eq!(parse_cluster_key(&backups("orders")), None);
+        assert_eq!(parse_cluster_key(&backup_request("orders")), None);
+        assert_eq!(cluster_of(&backups("orders")), Some("orders"));
     }
 
     #[test]

@@ -120,7 +120,7 @@ mod tests {
             cluster: "orders".into(),
             instance: instance.into(),
             epoch: 1,
-            action: CommandAction::Run { role, upstream: None, mode },
+            action: CommandAction::Run { role, upstream: None, mode, restore: None },
         }
     }
 

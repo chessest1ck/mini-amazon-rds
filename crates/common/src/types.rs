@@ -89,6 +89,34 @@ pub struct HostInfo {
     pub agent_url: String,
 }
 
+/// Where an instance's data comes from when it is restored from a backup.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreFrom {
+    pub prefix: String,
+    pub target_time: Option<DateTime<Utc>>,
+}
+
+/// One base backup, as listed by `wal-g backup-list`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupInfo {
+    pub name: String,
+    pub finish_time: DateTime<Utc>,
+}
+
+/// A request for an immediate backup, stored at `keys::backup_request`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupRequest {
+    pub requested_at: DateTime<Utc>,
+}
+
+/// Bucket that holds every cluster's backups and WAL archive.
+pub const BACKUP_BUCKET: &str = "minirds-backups";
+
+/// The S3 prefix of one cluster's backups and WAL archive.
+pub fn backup_prefix(cluster: &str) -> String {
+    format!("s3://{BACKUP_BUCKET}/{cluster}")
+}
+
 /// What the controller asks an agent to do with one instance.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -97,6 +125,9 @@ pub enum CommandAction {
         role: Role,
         upstream: Option<InstanceId>,
         mode: ReplicationMode,
+        /// Set only on the primary of a cluster being restored from a backup.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restore: Option<RestoreFrom>,
     },
     Stop,
     Destroy,
@@ -253,6 +284,7 @@ mod tests {
             role: Role::Primary,
             upstream: None,
             mode: ReplicationMode::Async,
+            restore: None,
         };
         let v = serde_json::to_value(&run).unwrap();
         assert_eq!(v["action"], "run");
@@ -279,6 +311,7 @@ mod tests {
                 role: Role::Replica,
                 upstream: Some("orders-0".into()),
                 mode: ReplicationMode::Sync,
+                restore: None,
             },
         };
         let v = serde_json::to_value(&cmd).unwrap();
@@ -288,6 +321,32 @@ mod tests {
         assert_eq!(v["action"]["upstream"], "orders-0");
         assert_eq!(v["epoch"], 3);
         assert_eq!(serde_json::from_value::<AgentCommand>(v).unwrap(), cmd);
+    }
+
+    #[test]
+    fn run_without_restore_field_still_parses_and_omits_it() {
+        let old = serde_json::json!({"action":"run","role":"primary","upstream":null,"mode":"async"});
+        let run: CommandAction = serde_json::from_value(old).unwrap();
+        assert!(matches!(run, CommandAction::Run { restore: None, .. }));
+        assert!(serde_json::to_value(&run).unwrap().get("restore").is_none());
+        let with = CommandAction::Run {
+            role: Role::Primary,
+            upstream: None,
+            mode: ReplicationMode::Async,
+            restore: Some(RestoreFrom { prefix: backup_prefix("a"), target_time: Some(Utc::now()) }),
+        };
+        let v = serde_json::to_value(&with).unwrap();
+        assert_eq!(v["restore"]["prefix"], "s3://minirds-backups/a");
+        assert_eq!(serde_json::from_value::<CommandAction>(v).unwrap(), with);
+    }
+
+    #[test]
+    fn backup_types_round_trip() {
+        let b = BackupInfo { name: "base_1".into(), finish_time: Utc::now() };
+        let v: Vec<BackupInfo> = serde_json::from_str(&serde_json::to_string(&vec![b.clone()]).unwrap()).unwrap();
+        assert_eq!(v, vec![b]);
+        let r = BackupRequest { requested_at: Utc::now() };
+        assert_eq!(serde_json::from_str::<BackupRequest>(&serde_json::to_string(&r).unwrap()).unwrap(), r);
     }
 
     #[test]

@@ -267,6 +267,7 @@ mod tests {
             role: Role::Replica,
             upstream: Some("orders-0".into()),
             mode: common::ReplicationMode::Async,
+            restore: None,
         });
         assert!(should_report(Some(&run)));
         assert!(should_report(Some(&cmd(CommandAction::Stop))), "the controller waits for Stopped");

@@ -513,12 +513,14 @@ fn run_action(
             role: Role::Primary,
             upstream: None,
             mode,
+            restore: None,
         }
     } else {
         CommandAction::Run {
             role: Role::Replica,
             upstream: next.primary.clone(),
             mode,
+            restore: None,
         }
     }
 }
@@ -689,6 +691,7 @@ mod tests {
                 role: Role::Primary,
                 upstream: None,
                 mode: ReplicationMode::Async,
+                restore: None,
             }
         );
         assert_eq!(
@@ -697,6 +700,7 @@ mod tests {
                 role: Role::Replica,
                 upstream: Some("orders-0".into()),
                 mode: ReplicationMode::Async,
+                restore: None,
             }
         );
         assert!(p.delete_keys.is_empty());
@@ -725,6 +729,7 @@ mod tests {
                 role: Role::Primary,
                 upstream: None,
                 mode: ReplicationMode::Sync,
+                restore: None,
             }
         );
     }
@@ -1386,6 +1391,7 @@ mod tests {
                 role: Role::Primary,
                 upstream: None,
                 mode: ReplicationMode::Async,
+                restore: None,
             }
         );
         assert_eq!(
@@ -1394,6 +1400,7 @@ mod tests {
                 role: Role::Replica,
                 upstream: Some("orders-2".into()),
                 mode: ReplicationMode::Async,
+                restore: None,
             }
         );
         assert_eq!(action_of(&p.commands, "orders-0"), CommandAction::Stop);
@@ -1812,6 +1819,7 @@ mod tests {
                 role: Role::Replica,
                 upstream: Some("orders-0".into()),
                 mode: ReplicationMode::Async,
+                restore: None,
             }
         );
         let (key, destroy) = p
@@ -2097,6 +2105,7 @@ mod tests {
                     role: Role::Replica,
                     upstream: Some("orders-0".into()),
                     mode: ReplicationMode::Async,
+                    restore: None,
                 },
             },
         );
