@@ -116,6 +116,10 @@ pub async fn apply_step(
         Step::Destroy => {
             rt.remove(&cmd.instance, true).await?;
             epoch_seen.lock().unwrap().remove(&cmd.instance);
+            // Remove its bookmark (slot) on the primary first. If the primary
+            // can't be reached, this fails and we stop here: the status key
+            // stays, so the controller keeps the Destroy and we retry in 2 s.
+            crate::slots::drop_removed_slot(client, cmd).await?;
             // The instance is gone, so its status must go too. Done on every
             // pass (deleting a missing key is fine), so a status report that
             // raced with the removal gets cleaned up 2 s later.
