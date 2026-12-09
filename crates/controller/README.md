@@ -424,7 +424,12 @@ Known limits:
   mixes its WAL archive with the old one. Don't do that if the old backups still matter.
 - A restore from a cluster with no backups never becomes available (the restore container exits).
   The API cannot check S3 up front.
-- CLI commands `backup`, `backups` and `restore` come in a follow-up, once the `cli` branch is merged.
+- A `target_time` later than the newest archived WAL never becomes available either: Postgres stops
+  with `recovery ended before configured recovery target was reached`. WAL is archived when a
+  segment fills or `archive_timeout` (10 s) passes **with new writes**, so on an idle source the
+  last few seconds may not be in MinIO yet. Pick a time before the last write that was archived,
+  or run `select pg_switch_wal()` on the source first. Delete the stuck cluster; deleting works.
+- CLI commands `backup`, `backups` and `restore` are on branch `cli-backups` (stacked on `cli`).
 
 Try it end to end (needs the stack up): `bash scripts/test_backup_restore.sh`.
 
