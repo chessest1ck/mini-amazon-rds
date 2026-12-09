@@ -48,6 +48,8 @@ pub struct Plan {
     pub no_standby: bool,
     /// What the replacement step decided this pass, for the caller to log.
     pub replace: Option<ReplaceEvent>,
+    /// What the scaling step decided this pass, for the caller to log.
+    pub scale: Option<ScaleEvent>,
 }
 
 /// Why a member is being replaced.
@@ -72,6 +74,17 @@ pub enum ReplaceEvent {
     },
     /// `old` should be replaced but no live host is free. Nothing was changed.
     NoHost { old: InstanceId },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScaleEvent {
+    /// A new replica `instance` was added on `host`.
+    Added { instance: InstanceId, host: String },
+    /// `instance`, which ran on `host`, left the cluster and is destroyed.
+    Removed { instance: InstanceId, host: String },
+    /// The cluster should have `want` members but has `have`, and no live host is free.
+    /// Nothing was changed.
+    NoHost { want: usize, have: usize },
 }
 
 /// A replica chosen to become the primary.
@@ -120,6 +133,7 @@ pub fn plan(
     let mut failover = None;
     let mut no_standby = false;
     let mut replace = None;
+    let mut scale = None;
     // Members kept stopped: a stored Stop is written in the same transaction as the topology
     // change that retired the member, so it survives a restart of the controller.
     let mut retired = retired_members(commands, cluster);
@@ -188,6 +202,24 @@ pub fn plan(
                     host: old_host.clone(),
                 };
                 planned.push(command(cluster, &old, next.epoch, CommandAction::Destroy));
+            }
+            // One membership change per pass: scale only when nothing was replaced.
+            if replace.is_none() {
+                scale = scale_step(
+                    cluster,
+                    &mut next,
+                    spec.replicas,
+                    &live_hosts,
+                    live,
+                    &retired,
+                );
+                if let Some(ScaleEvent::Removed { instance, host }) = &scale {
+                    let old = Member {
+                        instance: instance.clone(),
+                        host: host.clone(),
+                    };
+                    planned.push(command(cluster, &old, next.epoch, CommandAction::Destroy));
+                }
             }
         }
         // Recomputed every pass, so it follows the mode and the current primary, and fills
@@ -288,6 +320,7 @@ pub fn plan(
         failover,
         no_standby,
         replace,
+        scale,
     }
 }
 
@@ -468,6 +501,58 @@ fn replace_step(
         });
     }
     Some(ReplaceEvent::NoHost { old: first })
+}
+
+/// Move the member count toward `spec_replicas + 1`, one member per call. Up: a new member on
+/// the first sorted live host that holds no member of this cluster. Down: remove a non-primary
+/// member, a retired one first, else the highest ordinal; the caller stores its `Destroy`. The
+/// primary is never removed. Epoch and primary stay as they are.
+fn scale_step(
+    cluster: &str,
+    next: &mut Topology,
+    spec_replicas: u32,
+    live_hosts: &HashSet<&str>,
+    live: &[HostInfo],
+    retired: &HashSet<InstanceId>,
+) -> Option<ScaleEvent> {
+    let want = spec_replicas as usize + 1;
+    let have = next.members.len();
+    if have < want {
+        let mut hosts: Vec<&str> = live.iter().map(|h| h.host.as_str()).collect();
+        hosts.sort_unstable();
+        hosts.dedup();
+        let free = hosts
+            .into_iter()
+            .find(|h| live_hosts.contains(h) && !next.members.iter().any(|m| m.host == *h));
+        let Some(host) = free else {
+            return Some(ScaleEvent::NoHost { want, have });
+        };
+        let new = Member {
+            instance: instance_id(cluster, next.next_ordinal),
+            host: host.to_string(),
+        };
+        next.next_ordinal += 1;
+        next.members.push(new.clone());
+        return Some(ScaleEvent::Added {
+            instance: new.instance,
+            host: new.host,
+        });
+    }
+    if have > want {
+        let primary = next.primary.as_deref();
+        let victim = next
+            .members
+            .iter()
+            .filter(|m| Some(m.instance.as_str()) != primary)
+            .max_by_key(|m| (retired.contains(&m.instance), ordinal(&m.instance)))?
+            .clone();
+        next.members.retain(|m| m.instance != victim.instance);
+        return Some(ScaleEvent::Removed {
+            instance: victim.instance,
+            host: victim.host,
+        });
+    }
+    None
 }
 
 /// The number after the last `-` in an instance id. Compared as a number, so `x-2` comes
@@ -2381,5 +2466,203 @@ mod tests {
         ));
         assert_eq!(p.replace, None);
         assert_eq!(p.topology.members, topo.members);
+    }
+
+    // --- scaling ---
+
+    fn live5() -> Vec<HostInfo> {
+        vec![host("h1"), host("h2"), host("h3"), host("h4"), host("h5")]
+    }
+
+    fn run_scale(sp: &ClusterSpec, topo: &Topology, live: &[HostInfo], cmds: &[(String, AgentCommand)]) -> Plan {
+        super::plan(
+            sp,
+            topo,
+            &healthy_at(1),
+            live,
+            cmds,
+            Some(6500),
+            &failed(&[]),
+            &HashSet::new(),
+        )
+    }
+
+    #[test]
+    fn scale_up_adds_one_member_per_pass() {
+        let (topo, cmds) = available();
+        // Two more replicas wanted: the first pass adds only orders-3, on the lowest free host.
+        let sp = spec(4, false);
+        let first = run_scale(&sp, &topo, &live5(), &cmds);
+        assert_eq!(
+            first.scale,
+            Some(ScaleEvent::Added {
+                instance: "orders-3".into(),
+                host: "h4".into()
+            })
+        );
+        assert_eq!(first.topology.members.len(), 4);
+        assert_eq!(first.topology.next_ordinal, 4);
+        assert_eq!(first.topology.primary, topo.primary);
+        assert_eq!(first.topology.epoch, topo.epoch);
+        assert_eq!(
+            action_of(&first.commands, "orders-3"),
+            CommandAction::Run {
+                role: Role::Replica,
+                upstream: Some("orders-0".into()),
+                mode: ReplicationMode::Async,
+                restore: None,
+            }
+        );
+        assert!(first.changed);
+
+        let stored = stored_after(&cmds, &first);
+        let second = run_scale(&sp, &first.topology, &live5(), &stored);
+        assert_eq!(
+            second.scale,
+            Some(ScaleEvent::Added {
+                instance: "orders-4".into(),
+                host: "h5".into()
+            })
+        );
+        assert_eq!(second.topology.members.len(), 5);
+
+        let stored = stored_after(&stored, &second);
+        let third = run_scale(&sp, &second.topology, &live5(), &stored);
+        assert_eq!(third.scale, None);
+        assert!(!third.changed);
+    }
+
+    #[test]
+    fn scale_up_without_free_host_is_no_host() {
+        let (topo, cmds) = available();
+        let p = run_scale(&spec(3, false), &topo, &live3(), &cmds);
+        assert_eq!(p.scale, Some(ScaleEvent::NoHost { want: 4, have: 3 }));
+        assert_eq!(p.topology, topo);
+        assert!(!p.changed);
+    }
+
+    #[test]
+    fn scale_down_removes_highest_replica_and_destroys_it() {
+        let (topo, cmds) = available();
+        let p = run_scale(&spec(1, false), &topo, &live3(), &cmds);
+        assert_eq!(
+            p.scale,
+            Some(ScaleEvent::Removed {
+                instance: "orders-2".into(),
+                host: "h3".into()
+            })
+        );
+        assert_eq!(members_of(&p.topology), [("orders-0", "h1"), ("orders-1", "h2")]);
+        assert_eq!(p.topology.primary.as_deref(), Some("orders-0"));
+        // Its stored Run is replaced by a Destroy under the same key.
+        let key = keys::command("h3", "orders-2");
+        let (_, destroy) = p.commands.iter().find(|(k, _)| *k == key).unwrap();
+        assert_eq!(destroy.action, CommandAction::Destroy);
+        assert!(!p.delete_keys.contains(&key));
+        assert!(p.changed);
+    }
+
+    #[test]
+    fn scale_down_prefers_a_retired_member() {
+        let (topo, _) = available();
+        let mut next = topo.clone();
+        let retired: HashSet<InstanceId> = ["orders-1".to_string()].into();
+        let live_hosts: HashSet<&str> = ["h1", "h2", "h3"].into();
+        let ev = scale_step("orders", &mut next, 1, &live_hosts, &live3(), &retired);
+        assert_eq!(
+            ev,
+            Some(ScaleEvent::Removed {
+                instance: "orders-1".into(),
+                host: "h2".into()
+            })
+        );
+        assert_eq!(members_of(&next), [("orders-0", "h1"), ("orders-2", "h3")]);
+    }
+
+    #[test]
+    fn scale_down_never_removes_the_primary() {
+        let (mut topo, cmds) = available();
+        // The primary has the highest ordinal.
+        topo.primary = Some("orders-2".into());
+        let p = run_scale(&spec(1, false), &topo, &live3(), &cmds);
+        assert_eq!(
+            p.scale,
+            Some(ScaleEvent::Removed {
+                instance: "orders-1".into(),
+                host: "h2".into()
+            })
+        );
+        // Down to zero replicas, one per pass: only the primary is left, then nothing happens.
+        let sp = spec(0, false);
+        let first = run_scale(&sp, &topo, &live3(), &cmds);
+        let stored = stored_after(&cmds, &first);
+        let second = run_scale(&sp, &first.topology, &live3(), &stored);
+        assert_eq!(members_of(&second.topology), [("orders-2", "h3")]);
+        let stored = stored_after(&stored, &second);
+        let third = run_scale(&sp, &second.topology, &live3(), &stored);
+        assert_eq!(third.scale, None);
+        assert_eq!(members_of(&third.topology), [("orders-2", "h3")]);
+    }
+
+    #[test]
+    fn no_scale_while_creating_or_failing_over() {
+        // Creating: placed, but not yet available.
+        let (mut topo, cmds) = available();
+        topo.phase = ClusterPhase::Creating;
+        let p = run_scale(&spec(0, false), &topo, &live3(), &cmds);
+        assert_eq!(p.scale, None);
+        assert_eq!(p.topology.members.len(), 3);
+
+        // A pass that starts a failover.
+        let (topo, cmds) = available();
+        let p = run_failover(
+            &spec(0, false),
+            &topo,
+            &replicas_at(100, 200),
+            &live3(),
+            &cmds,
+            &failed(&["orders-0"]),
+        );
+        assert!(matches!(p.failover, Some(FailoverEvent::Started(_))));
+        assert_eq!(p.scale, None);
+        assert_eq!(p.topology.members.len(), 3);
+
+        // A failover in progress.
+        let (started_plan, stored) = started();
+        let p = run_failover(
+            &spec(0, false),
+            &started_plan.topology,
+            &replicas_at(100, 200),
+            &live3(),
+            &stored,
+            &failed(&[]),
+        );
+        assert_eq!(p.scale, None);
+        assert_eq!(p.topology.members.len(), 3);
+    }
+
+    #[test]
+    fn no_scale_in_a_pass_that_replaces() {
+        let (topo, cmds) = available();
+        let stored = retire(&cmds, "orders-1");
+        // One replica wanted, three members, and orders-1 is retired with a free host: the
+        // pass replaces it and does not also scale.
+        let p = run_replace(&spec(0, false), &topo, &healthy_at(1), &live4(), &stored, &[]);
+        assert!(matches!(p.replace, Some(ReplaceEvent::Replaced { .. })));
+        assert_eq!(p.scale, None);
+        assert_eq!(p.topology.members.len(), 3);
+    }
+
+    #[test]
+    fn sync_names_follow_scale() {
+        let sp = sync_spec_of(2);
+        let (topo, cmds) = available_with(&sp);
+        assert_eq!(topo.sync_names, ["orders-1", "orders-2"]);
+
+        let down = run_scale(&sync_spec_of(1), &topo, &live4(), &cmds);
+        assert_eq!(down.topology.sync_names, ["orders-1"]);
+
+        let up = run_scale(&sync_spec_of(3), &topo, &live4(), &cmds);
+        assert_eq!(up.topology.sync_names, ["orders-1", "orders-2", "orders-3"]);
     }
 }

@@ -84,6 +84,19 @@ pub enum DeleteOutcome {
     Conflict,
 }
 
+pub enum SetReplicasOutcome {
+    /// The spec now has the new replica count.
+    Updated(ClusterRecord),
+    /// The spec already had this count; nothing was written.
+    Unchanged(ClusterRecord),
+    NotFound,
+    Deleting,
+    /// The cluster is still being created.
+    NotReady,
+    /// The spec or topology changed between our read and our write. The caller should retry.
+    Conflict,
+}
+
 fn initial_topology() -> Topology {
     Topology {
         phase: ClusterPhase::Creating,
@@ -372,6 +385,69 @@ pub async fn mark_deleting(client: &Client, name: &str) -> Result<DeleteOutcome,
         marked_spec,
         Some(&marked_topo),
     )))
+}
+
+/// Change a cluster's replica count. The reconciler does the work later. Like `mark_deleting`,
+/// the write is guarded by the mod_revision of the spec and the topology, so a concurrent
+/// change (a delete, or the cluster leaving the phase we checked) makes this return `Conflict`.
+pub async fn set_replicas(
+    client: &Client,
+    name: &str,
+    replicas: u32,
+) -> Result<SetReplicasOutcome, StoreError> {
+    let mut kv = client.kv_client();
+    let spec_key = keys::spec(name);
+    let topo_key = keys::topology(name);
+
+    let resp = kv
+        .get(
+            keys::cluster_prefix(name),
+            Some(GetOptions::new().with_prefix()),
+        )
+        .await?;
+    let mut spec_kv: Option<&KeyValue> = None;
+    let mut topo_kv: Option<&KeyValue> = None;
+    for item in resp.kvs() {
+        let key = item.key_str()?;
+        if key == spec_key {
+            spec_kv = Some(item);
+        } else if key == topo_key {
+            topo_kv = Some(item);
+        }
+    }
+    let Some(spec_kv) = spec_kv else {
+        return Ok(SetReplicasOutcome::NotFound);
+    };
+    let Some(topo_kv) = topo_kv else {
+        return Err(StoreError::Inconsistent(format!(
+            "cluster {name:?} has a spec but no topology"
+        )));
+    };
+
+    let spec: ClusterSpec = serde_json::from_slice(spec_kv.value())?;
+    let topo: Topology = serde_json::from_slice(topo_kv.value())?;
+    if spec.deleting {
+        return Ok(SetReplicasOutcome::Deleting);
+    }
+    if topo.phase == ClusterPhase::Creating {
+        return Ok(SetReplicasOutcome::NotReady);
+    }
+    if spec.replicas == replicas {
+        return Ok(SetReplicasOutcome::Unchanged(record(spec, Some(&topo))));
+    }
+
+    let mut new_spec = spec;
+    new_spec.replicas = replicas;
+    let txn = Txn::new()
+        .when([
+            Compare::mod_revision(spec_key.clone(), CompareOp::Equal, spec_kv.mod_revision()),
+            Compare::mod_revision(topo_key, CompareOp::Equal, topo_kv.mod_revision()),
+        ])
+        .and_then([TxnOp::put(spec_key, serde_json::to_vec(&new_spec)?, None)]);
+    if !kv.txn(txn).await?.succeeded() {
+        return Ok(SetReplicasOutcome::Conflict);
+    }
+    Ok(SetReplicasOutcome::Updated(record(new_spec, Some(&topo))))
 }
 
 #[derive(Default)]

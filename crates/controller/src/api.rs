@@ -6,6 +6,7 @@
 //! - POST   /clusters          {name, replicas, mode?} -> 202 ClusterView
 //! - GET    /clusters                           -> 200 [ClusterView]
 //! - GET    /clusters/{name}                    -> 200 ClusterView | 404
+//! - PATCH  /clusters/{name}    {replicas}      -> 202 ClusterView | 400 | 404 | 409
 //! - DELETE /clusters/{name}                    -> 202 ClusterView | 404
 //! - POST   /clusters/{name}/backups            -> 202 {requested_at} | 404 | 409
 //! - GET    /clusters/{name}/backups            -> 200 [{name, finish_time}] | 404
@@ -27,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::error;
 
-use crate::store::{self, ClusterRecord, CreateOutcome, DeleteOutcome};
+use crate::store::{self, ClusterRecord, CreateOutcome, DeleteOutcome, SetReplicasOutcome};
 
 /// `replicas` counts standby replicas and does not include the primary. The largest
 /// allowed value keeps the total at five instances (one primary plus four replicas).
@@ -41,7 +42,10 @@ pub struct AppState {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/clusters", post(create_cluster).get(list_clusters))
-        .route("/clusters/{name}", get(get_cluster).delete(delete_cluster))
+        .route(
+            "/clusters/{name}",
+            get(get_cluster).patch(scale_cluster).delete(delete_cluster),
+        )
         .route(
             "/clusters/{name}/backups",
             post(request_backup).get(list_backups),
@@ -57,6 +61,11 @@ pub struct CreateClusterRequest {
     pub mode: Option<ReplicationMode>,
     /// Create the cluster from another cluster's backups.
     pub restore: Option<RestoreSource>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ScaleClusterRequest {
+    pub replicas: u32,
 }
 
 /// Response shape for one cluster. Field names match the create request.
@@ -134,21 +143,27 @@ fn check_name(name: &str) -> Result<(), ApiError> {
     }
 }
 
-/// Validate a create request and turn it into the spec to store.
-fn new_spec(req: &CreateClusterRequest) -> Result<ClusterSpec, ApiError> {
-    check_name(&req.name)?;
-    if req.replicas > MAX_REPLICAS {
+/// The replica count rules shared by create and scale.
+fn check_replicas(replicas: u32, mode: ReplicationMode) -> Result<(), ApiError> {
+    if replicas > MAX_REPLICAS {
         return Err(ApiError::BadRequest(format!(
             "replicas must be between 0 and {MAX_REPLICAS} (standbys, not counting the primary)"
         )));
     }
-    let mode = req.mode.unwrap_or(ReplicationMode::Async);
     // With no standby there is nothing to wait for, so sync would silently act like async.
-    if mode == ReplicationMode::Sync && req.replicas == 0 {
+    if mode == ReplicationMode::Sync && replicas == 0 {
         return Err(ApiError::BadRequest(
             "sync mode needs at least 1 replica".to_string(),
         ));
     }
+    Ok(())
+}
+
+/// Validate a create request and turn it into the spec to store.
+fn new_spec(req: &CreateClusterRequest) -> Result<ClusterSpec, ApiError> {
+    check_name(&req.name)?;
+    let mode = req.mode.unwrap_or(ReplicationMode::Async);
+    check_replicas(req.replicas, mode)?;
     if let Some(src) = &req.restore {
         check_name(&src.from_cluster)?;
         if src.from_cluster == req.name {
@@ -204,6 +219,34 @@ async fn get_cluster(
     match store::get_cluster(&st.etcd, &name).await? {
         Some(rec) => Ok(Json(ClusterView::from(rec))),
         None => Err(ApiError::NotFound),
+    }
+}
+
+async fn scale_cluster(
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+    Json(req): Json<ScaleClusterRequest>,
+) -> Result<Response, ApiError> {
+    check_name(&name)?;
+    // The mode never changes, so reading it here and writing below is safe.
+    let Some(rec) = store::get_cluster(&st.etcd, &name).await? else {
+        return Err(ApiError::NotFound);
+    };
+    check_replicas(req.replicas, rec.spec.mode)?;
+    match store::set_replicas(&st.etcd, &name, req.replicas).await? {
+        SetReplicasOutcome::Updated(rec) | SetReplicasOutcome::Unchanged(rec) => {
+            Ok((StatusCode::ACCEPTED, Json(ClusterView::from(rec))).into_response())
+        }
+        SetReplicasOutcome::NotFound => Err(ApiError::NotFound),
+        SetReplicasOutcome::Deleting => Err(ApiError::Conflict(format!(
+            "cluster {name:?} is being deleted"
+        ))),
+        SetReplicasOutcome::NotReady => Err(ApiError::Conflict(
+            "cluster is still being created; wait until available".to_string(),
+        )),
+        SetReplicasOutcome::Conflict => Err(ApiError::Conflict(
+            "cluster changed while scaling; retry".to_string(),
+        )),
     }
 }
 
@@ -278,6 +321,21 @@ mod tests {
             new_spec(&request(body)),
             Err(ApiError::BadRequest(_))
         ));
+    }
+
+    #[test]
+    fn scale_validation_matches_create() {
+        assert!(check_replicas(MAX_REPLICAS, ReplicationMode::Async).is_ok());
+        assert!(check_replicas(0, ReplicationMode::Async).is_ok());
+        assert!(matches!(
+            check_replicas(MAX_REPLICAS + 1, ReplicationMode::Async),
+            Err(ApiError::BadRequest(_))
+        ));
+        assert!(matches!(
+            check_replicas(0, ReplicationMode::Sync),
+            Err(ApiError::BadRequest(_))
+        ));
+        assert!(check_replicas(1, ReplicationMode::Sync).is_ok());
     }
 
     #[test]
