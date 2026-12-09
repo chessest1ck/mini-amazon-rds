@@ -22,3 +22,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 bollard = "0.17"
 futures-util = "0.3"
 clap = { version = "4", features = ["derive", "env"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json"] }
+wiremock = "0.6"
+assert_cmd = "2"
+predicates = "3"
