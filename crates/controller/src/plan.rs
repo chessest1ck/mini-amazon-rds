@@ -23,7 +23,7 @@ use std::ops::RangeInclusive;
 
 use common::{
     AgentCommand, ClusterPhase, ClusterSpec, CommandAction, HostInfo, InstanceId, InstanceStatus,
-    Member, ReplicationMode, Role, Topology, instance_id, keys,
+    Member, ReplicationMode, RestoreFrom, Role, Topology, backup_prefix, instance_id, keys,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -136,6 +136,8 @@ pub fn plan(
             delete_keys.push(keys::spec(cluster));
             delete_keys.push(keys::topology(cluster));
             delete_keys.push(keys::primary(cluster));
+            delete_keys.push(keys::backups(cluster));
+            delete_keys.push(keys::backup_request(cluster));
             delete_keys.extend(statuses.iter().map(|s| keys::status(cluster, &s.instance)));
             delete_keys.extend(
                 commands
@@ -195,8 +197,34 @@ pub fn plan(
         no_standby = spec.mode == ReplicationMode::Sync
             && !next.members.is_empty()
             && next.sync_names.is_empty();
+        // While a restored cluster is being created, its primary replays archived WAL and
+        // promotes itself. Replicas wait until it has: they would copy from a server that is
+        // still in recovery. Once the phase is no longer Creating the restore source is dropped.
+        let restore = spec
+            .restore
+            .as_ref()
+            .filter(|_| next.phase == ClusterPhase::Creating)
+            .map(|src| RestoreFrom {
+                prefix: backup_prefix(&src.from_cluster),
+                target_time: src.target_time,
+            });
+        let primary_promoted = restore.is_none()
+            || next.members.iter().any(|m| {
+                next.primary.as_deref() == Some(m.instance.as_str())
+                    && live_hosts.contains(m.host.as_str())
+                    && member_status(statuses, m)
+                        .is_some_and(|s| s.role == Role::Primary && s.db_reachable)
+            });
         for m in next.members.clone() {
-            let action = run_action(&next, &m, spec.mode, &retired);
+            let mut action = run_action(&next, &m, spec.mode, &retired);
+            let is_primary = next.primary.as_deref() == Some(m.instance.as_str());
+            if let CommandAction::Run { restore: slot, .. } = &mut action {
+                if is_primary {
+                    slot.clone_from(&restore);
+                } else if !primary_promoted {
+                    continue;
+                }
+            }
             planned.push(command(cluster, &m, next.epoch, action));
         }
         if next.phase == ClusterPhase::Creating
@@ -577,7 +605,7 @@ fn member_healthy(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use common::ReplicationMode;
+    use common::{ReplicationMode, RestoreSource};
     use serde_json::json;
 
     /// `super::plan` with port 6500 free. Tests about ports call `super::plan` directly.
@@ -670,6 +698,75 @@ mod tests {
             .find(|(_, c)| c.instance == instance)
             .map(|(_, c)| c.action.clone())
             .unwrap()
+    }
+
+    fn restore_spec(replicas: u32) -> ClusterSpec {
+        ClusterSpec {
+            restore: Some(RestoreSource {
+                from_cluster: "src".into(),
+                target_time: Some("2026-12-09T10:00:00Z".parse().unwrap()),
+            }),
+            ..spec(replicas, false)
+        }
+    }
+
+    fn restore_plan(sp: &ClusterSpec, topo: &Topology, statuses: &[InstanceStatus], cmds: &[(String, AgentCommand)]) -> Plan {
+        let live = [host("h1"), host("h2"), host("h3")];
+        super::plan(sp, topo, statuses, &live, cmds, Some(6500), &HashSet::new(), &HashSet::new())
+    }
+
+    #[test]
+    fn restore_primary_gets_restore_source() {
+        let p = restore_plan(&restore_spec(2), &fresh(), &[], &[]);
+        let CommandAction::Run { role: Role::Primary, restore, .. } = action_of(&p.commands, "orders-0") else {
+            panic!("expected a primary Run")
+        };
+        let r = restore.expect("restore source");
+        assert_eq!(r.prefix, "s3://minirds-backups/src");
+        assert_eq!(r.target_time, Some("2026-12-09T10:00:00Z".parse().unwrap()));
+    }
+
+    #[test]
+    fn restore_holds_replicas_until_primary_promoted() {
+        let sp = restore_spec(2);
+        let first = restore_plan(&sp, &fresh(), &[], &[]);
+        assert_eq!(first.commands.len(), 1, "only the primary has a command");
+        // Still recovering: the agent reports it as a replica.
+        let recovering = [status("orders-0", "h1", "replica", 1, None)];
+        let p = restore_plan(&sp, &first.topology, &recovering, &first.commands);
+        assert_eq!(p.commands.len(), 1);
+        assert_eq!(p.topology.phase, ClusterPhase::Creating);
+    }
+
+    #[test]
+    fn restore_replicas_start_after_promotion() {
+        let sp = restore_spec(2);
+        let first = restore_plan(&sp, &fresh(), &[], &[]);
+        let promoted = [status("orders-0", "h1", "primary", 1, None)];
+        let p = restore_plan(&sp, &first.topology, &promoted, &first.commands);
+        assert_eq!(p.commands.len(), 3);
+        assert!(matches!(
+            action_of(&p.commands, "orders-1"),
+            CommandAction::Run { role: Role::Replica, restore: None, .. }
+        ));
+        // The primary keeps its restore source while the cluster is still Creating.
+        assert!(matches!(
+            action_of(&p.commands, "orders-0"),
+            CommandAction::Run { restore: Some(_), .. }
+        ));
+        // Everything healthy: Available, and the restore source is dropped on the next pass.
+        let healthy = healthy_statuses();
+        let done = restore_plan(&sp, &p.topology, &healthy, &p.commands);
+        assert_eq!(done.topology.phase, ClusterPhase::Available);
+        let after = restore_plan(&sp, &done.topology, &healthy, &done.commands);
+        assert!(after.commands.iter().all(|(_, c)| matches!(c.action, CommandAction::Run { restore: None, .. })));
+    }
+
+    #[test]
+    fn normal_create_has_no_restore() {
+        let p = placed();
+        assert_eq!(p.commands.len(), 3);
+        assert!(p.commands.iter().all(|(_, c)| matches!(c.action, CommandAction::Run { restore: None, .. })));
     }
 
     #[test]
