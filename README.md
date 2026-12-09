@@ -20,8 +20,6 @@ docker compose version && protoc --version && cargo --version
 
 ## Getting started
 
-Prerequisite: `protoc` is required to build (`brew install protobuf` on macOS, `apt install protobuf-compiler` on Debian/Ubuntu).
-
 ```sh
 docker network create minirds            # once
 docker build -t minirds/postgres:17 deploy/postgres
