@@ -14,8 +14,8 @@ use etcd_client::{Client, PutOptions};
 use tokio::sync::watch;
 use tracing::{info, warn};
 
-/// How long the key lives without a renewal.
-pub const LEASE_TTL_SECS: i64 = 5;
+/// How long the key lives without a renewal. Shared with the controller.
+pub const LEASE_TTL_SECS: i64 = common::timing::HOST_LEASE_TTL_SECS;
 /// How often we renew. Well under the TTL, so one slow renewal doesn't lose the key.
 pub const KEEPALIVE_EVERY: Duration = Duration::from_millis(1500);
 /// Give up on one renewal attempt after this long (etcd unreachable).

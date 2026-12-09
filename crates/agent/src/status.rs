@@ -27,8 +27,8 @@ use crate::runtime::Runtime;
 /// Fencing (Task 8) compares it with the topology's epoch.
 pub type EpochSeen = Arc<Mutex<HashMap<InstanceId, u64>>>;
 
-/// How often we report.
-pub const REPORT_EVERY: Duration = Duration::from_secs(1);
+/// How often we report. Shared with the controller.
+pub const REPORT_EVERY: Duration = common::timing::STATUS_REPORT_EVERY;
 /// One probe (connect + questions) must finish within this, or the DB counts as unreachable.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
