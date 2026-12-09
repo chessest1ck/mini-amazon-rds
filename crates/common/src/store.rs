@@ -133,17 +133,9 @@ impl Store {
         let (tx, rx) = mpsc::channel(16);
         tokio::spawn(async move {
             // `stream` owns the etcd watcher; it lives as long as this task.
-            loop {
-                match stream.message().await {
-                    Ok(Some(resp)) => {
-                        if resp.events().is_empty() {
-                            continue;
-                        }
-                        if tx.send(()).await.is_err() {
-                            break;
-                        }
-                    }
-                    _ => break,
+            while let Ok(Some(resp)) = stream.message().await {
+                if !resp.events().is_empty() && tx.send(()).await.is_err() {
+                    break;
                 }
             }
         });
