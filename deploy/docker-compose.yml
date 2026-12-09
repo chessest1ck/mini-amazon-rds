@@ -8,6 +8,11 @@ x-etcd: &etcd
 x-etcd-env: &etcd-env
   MINIRDS_ETCD: http://etcd1:2379,http://etcd2:2379,http://etcd3:2379
 
+x-s3-env: &s3-env
+  AWS_ACCESS_KEY_ID: minioadmin
+  AWS_SECRET_ACCESS_KEY: minioadmin
+  AWS_ENDPOINT: http://minio:9000
+
 x-rust: &rust
   build:
     context: ..
@@ -112,7 +117,7 @@ services:
       MINIRDS_HOST: host1
       MINIRDS_AGENT_URL: http://host1:7000
       MINIRDS_LISTEN: 0.0.0.0:7000
-      <<: *etcd-env
+      <<: [*etcd-env, *s3-env]
 
   host2:
     <<: *rust
@@ -123,7 +128,7 @@ services:
       MINIRDS_HOST: host2
       MINIRDS_AGENT_URL: http://host2:7000
       MINIRDS_LISTEN: 0.0.0.0:7000
-      <<: *etcd-env
+      <<: [*etcd-env, *s3-env]
 
   host3:
     <<: *rust
@@ -134,7 +139,7 @@ services:
       MINIRDS_HOST: host3
       MINIRDS_AGENT_URL: http://host3:7000
       MINIRDS_LISTEN: 0.0.0.0:7000
-      <<: *etcd-env
+      <<: [*etcd-env, *s3-env]
 
   controller1:
     <<: *rust

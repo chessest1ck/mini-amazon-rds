@@ -23,7 +23,7 @@ use std::ops::RangeInclusive;
 
 use common::{
     AgentCommand, ClusterPhase, ClusterSpec, CommandAction, HostInfo, InstanceId, InstanceStatus,
-    Member, ReplicationMode, Role, Topology, instance_id, keys,
+    Member, ReplicationMode, RestoreFrom, Role, Topology, backup_prefix, instance_id, keys,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -126,16 +126,21 @@ pub fn plan(
 
     if spec.deleting {
         next.phase = ClusterPhase::Deleting;
-        // Done when every member is stopped, or its host is gone. A cluster with no
-        // members is also done.
+        // Done when every member is stopped, its host is gone, or it never reported a
+        // status (it never started, e.g. a replica held back during a restore; if a container
+        // does exist, the agent's cleanup removes it as a leftover of a deleted cluster).
+        // A cluster with no members is also done.
         let all_stopped = next.members.iter().all(|m| {
-            !live_hosts.contains(m.host.as_str()) || member_role(statuses, m) == Some(Role::Stopped)
+            !live_hosts.contains(m.host.as_str())
+                || matches!(member_role(statuses, m), None | Some(Role::Stopped))
         });
         if all_stopped {
             cluster_removed = true;
             delete_keys.push(keys::spec(cluster));
             delete_keys.push(keys::topology(cluster));
             delete_keys.push(keys::primary(cluster));
+            delete_keys.push(keys::backups(cluster));
+            delete_keys.push(keys::backup_request(cluster));
             delete_keys.extend(statuses.iter().map(|s| keys::status(cluster, &s.instance)));
             delete_keys.extend(
                 commands
@@ -195,8 +200,34 @@ pub fn plan(
         no_standby = spec.mode == ReplicationMode::Sync
             && !next.members.is_empty()
             && next.sync_names.is_empty();
+        // While a restored cluster is being created, its primary replays archived WAL and
+        // promotes itself. Replicas wait until it has: they would copy from a server that is
+        // still in recovery. Once the phase is no longer Creating the restore source is dropped.
+        let restore = spec
+            .restore
+            .as_ref()
+            .filter(|_| next.phase == ClusterPhase::Creating)
+            .map(|src| RestoreFrom {
+                prefix: backup_prefix(&src.from_cluster),
+                target_time: src.target_time,
+            });
+        let primary_promoted = restore.is_none()
+            || next.members.iter().any(|m| {
+                next.primary.as_deref() == Some(m.instance.as_str())
+                    && live_hosts.contains(m.host.as_str())
+                    && member_status(statuses, m)
+                        .is_some_and(|s| s.role == Role::Primary && s.db_reachable)
+            });
         for m in next.members.clone() {
-            let action = run_action(&next, &m, spec.mode, &retired);
+            let mut action = run_action(&next, &m, spec.mode, &retired);
+            let is_primary = next.primary.as_deref() == Some(m.instance.as_str());
+            if let CommandAction::Run { restore: slot, .. } = &mut action {
+                if is_primary {
+                    slot.clone_from(&restore);
+                } else if !primary_promoted {
+                    continue;
+                }
+            }
             planned.push(command(cluster, &m, next.epoch, action));
         }
         if next.phase == ClusterPhase::Creating
@@ -513,12 +544,14 @@ fn run_action(
             role: Role::Primary,
             upstream: None,
             mode,
+            restore: None,
         }
     } else {
         CommandAction::Run {
             role: Role::Replica,
             upstream: next.primary.clone(),
             mode,
+            restore: None,
         }
     }
 }
@@ -575,7 +608,7 @@ fn member_healthy(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use common::ReplicationMode;
+    use common::{ReplicationMode, RestoreSource};
     use serde_json::json;
 
     /// `super::plan` with port 6500 free. Tests about ports call `super::plan` directly.
@@ -670,6 +703,75 @@ mod tests {
             .unwrap()
     }
 
+    fn restore_spec(replicas: u32) -> ClusterSpec {
+        ClusterSpec {
+            restore: Some(RestoreSource {
+                from_cluster: "src".into(),
+                target_time: Some("2026-12-09T10:00:00Z".parse().unwrap()),
+            }),
+            ..spec(replicas, false)
+        }
+    }
+
+    fn restore_plan(sp: &ClusterSpec, topo: &Topology, statuses: &[InstanceStatus], cmds: &[(String, AgentCommand)]) -> Plan {
+        let live = [host("h1"), host("h2"), host("h3")];
+        super::plan(sp, topo, statuses, &live, cmds, Some(6500), &HashSet::new(), &HashSet::new())
+    }
+
+    #[test]
+    fn restore_primary_gets_restore_source() {
+        let p = restore_plan(&restore_spec(2), &fresh(), &[], &[]);
+        let CommandAction::Run { role: Role::Primary, restore, .. } = action_of(&p.commands, "orders-0") else {
+            panic!("expected a primary Run")
+        };
+        let r = restore.expect("restore source");
+        assert_eq!(r.prefix, "s3://minirds-backups/src");
+        assert_eq!(r.target_time, Some("2026-12-09T10:00:00Z".parse().unwrap()));
+    }
+
+    #[test]
+    fn restore_holds_replicas_until_primary_promoted() {
+        let sp = restore_spec(2);
+        let first = restore_plan(&sp, &fresh(), &[], &[]);
+        assert_eq!(first.commands.len(), 1, "only the primary has a command");
+        // Still recovering: the agent reports it as a replica.
+        let recovering = [status("orders-0", "h1", "replica", 1, None)];
+        let p = restore_plan(&sp, &first.topology, &recovering, &first.commands);
+        assert_eq!(p.commands.len(), 1);
+        assert_eq!(p.topology.phase, ClusterPhase::Creating);
+    }
+
+    #[test]
+    fn restore_replicas_start_after_promotion() {
+        let sp = restore_spec(2);
+        let first = restore_plan(&sp, &fresh(), &[], &[]);
+        let promoted = [status("orders-0", "h1", "primary", 1, None)];
+        let p = restore_plan(&sp, &first.topology, &promoted, &first.commands);
+        assert_eq!(p.commands.len(), 3);
+        assert!(matches!(
+            action_of(&p.commands, "orders-1"),
+            CommandAction::Run { role: Role::Replica, restore: None, .. }
+        ));
+        // The primary keeps its restore source while the cluster is still Creating.
+        assert!(matches!(
+            action_of(&p.commands, "orders-0"),
+            CommandAction::Run { restore: Some(_), .. }
+        ));
+        // Everything healthy: Available, and the restore source is dropped on the next pass.
+        let healthy = healthy_statuses();
+        let done = restore_plan(&sp, &p.topology, &healthy, &p.commands);
+        assert_eq!(done.topology.phase, ClusterPhase::Available);
+        let after = restore_plan(&sp, &done.topology, &healthy, &done.commands);
+        assert!(after.commands.iter().all(|(_, c)| matches!(c.action, CommandAction::Run { restore: None, .. })));
+    }
+
+    #[test]
+    fn normal_create_has_no_restore() {
+        let p = placed();
+        assert_eq!(p.commands.len(), 3);
+        assert!(p.commands.iter().all(|(_, c)| matches!(c.action, CommandAction::Run { restore: None, .. })));
+    }
+
     #[test]
     fn placement_with_three_hosts() {
         let p = placed();
@@ -689,6 +791,7 @@ mod tests {
                 role: Role::Primary,
                 upstream: None,
                 mode: ReplicationMode::Async,
+                restore: None,
             }
         );
         assert_eq!(
@@ -697,6 +800,7 @@ mod tests {
                 role: Role::Replica,
                 upstream: Some("orders-0".into()),
                 mode: ReplicationMode::Async,
+                restore: None,
             }
         );
         assert!(p.delete_keys.is_empty());
@@ -725,6 +829,7 @@ mod tests {
                 role: Role::Primary,
                 upstream: None,
                 mode: ReplicationMode::Sync,
+                restore: None,
             }
         );
     }
@@ -993,6 +1098,43 @@ mod tests {
             assert!(p.delete_keys.contains(key), "{key}");
         }
         assert!(p.changed);
+    }
+
+    #[test]
+    fn deleting_counts_a_member_that_never_reported_as_done() {
+        // A restore whose primary never promoted: a replica was held back and never started.
+        let first = placed();
+        let live = [host("h1"), host("h2"), host("h3")];
+        let statuses = vec![
+            status("orders-0", "h1", "stopped", 1, None),
+            status("orders-1", "h2", "stopped", 1, None),
+        ];
+        let p = plan(
+            &spec(2, true),
+            &first.topology,
+            &statuses,
+            &live,
+            &first.commands,
+        );
+        assert!(p.delete_keys.contains(&keys::spec("orders")));
+    }
+
+    #[test]
+    fn deleting_waits_for_a_member_that_is_still_running() {
+        let first = placed();
+        let live = [host("h1"), host("h2"), host("h3")];
+        let statuses = vec![
+            status("orders-0", "h1", "stopped", 1, None),
+            status("orders-1", "h2", "replica", 1, Some("orders-0")),
+        ];
+        let p = plan(
+            &spec(2, true),
+            &first.topology,
+            &statuses,
+            &live,
+            &first.commands,
+        );
+        assert!(!p.delete_keys.contains(&keys::spec("orders")));
     }
 
     #[test]
@@ -1386,6 +1528,7 @@ mod tests {
                 role: Role::Primary,
                 upstream: None,
                 mode: ReplicationMode::Async,
+                restore: None,
             }
         );
         assert_eq!(
@@ -1394,6 +1537,7 @@ mod tests {
                 role: Role::Replica,
                 upstream: Some("orders-2".into()),
                 mode: ReplicationMode::Async,
+                restore: None,
             }
         );
         assert_eq!(action_of(&p.commands, "orders-0"), CommandAction::Stop);
@@ -1812,6 +1956,7 @@ mod tests {
                 role: Role::Replica,
                 upstream: Some("orders-0".into()),
                 mode: ReplicationMode::Async,
+                restore: None,
             }
         );
         let (key, destroy) = p
@@ -2097,6 +2242,7 @@ mod tests {
                     role: Role::Replica,
                     upstream: Some("orders-0".into()),
                     mode: ReplicationMode::Async,
+                    restore: None,
                 },
             },
         );

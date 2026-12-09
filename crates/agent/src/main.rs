@@ -4,13 +4,16 @@
 //! - MINIRDS_HOST       this host's name, e.g. host1 (required)
 //! - MINIRDS_AGENT_URL  where the controller can reach this agent (default http://{host}:7000)
 //! - MINIRDS_ETCD       comma-separated etcd endpoints (default http://127.0.0.1:2379)
+//! - AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_ENDPOINT  passed to every Postgres container for WAL-G
+//! - MINIRDS_BACKUP_INTERVAL_SECS  time between scheduled backups (default 3600)
 
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use common::HostInfo;
 use minirds_agent::cleanup::run_cleanup_loop;
-use minirds_agent::commands::run_command_loop;
+use minirds_agent::backups::run_backup_loop;
+use minirds_agent::commands::{S3Env, run_command_loop};
 use minirds_agent::fence::run_fence_loop;
 use minirds_agent::heartbeat::{connect_etcd, last_renewed_now, run_lease_loop};
 use minirds_agent::runtime::Runtime;
@@ -67,11 +70,13 @@ async fn main() -> Result<()> {
     };
     let fenced = Arc::new(Mutex::new(locked.clone()));
 
-    // 4. Start the seven loops: "I'm alive", "here's what I see",
+    // 4. Start the eight loops: "I'm alive", "here's what I see",
     //    "do what the controller says", "lock stale primaries",
     //    "clear away leftovers from deleted clusters",
     //    "keep each primary's sync setting right",
-    //    "lock my own primaries if I lose etcd".
+    //    "lock my own primaries if I lose etcd",
+    //    "back up my primaries".
+    let s3 = S3Env::from_env();
     let (lease_tx, _lease_rx) = watch::channel(None);
     let last_renewed = last_renewed_now();
     let info = HostInfo {
@@ -99,12 +104,18 @@ async fn main() -> Result<()> {
         host.clone(),
         last_renewed,
         epoch_seen.clone(),
-        fenced,
+        fenced.clone(),
         locked,
     ));
     let sync = tokio::spawn(run_sync_loop(client.clone(), rt.clone(), host.clone()));
     let cleanup = tokio::spawn(run_cleanup_loop(client.clone(), rt.clone(), host.clone(), epoch_seen.clone()));
-    let commands = tokio::spawn(run_command_loop(client, rt, host, epoch_seen));
+    let backups = tokio::spawn(run_backup_loop(
+        client.clone(),
+        rt.clone(),
+        host.clone(),
+        fenced.clone(),
+    ));
+    let commands = tokio::spawn(run_command_loop(client, rt, host, epoch_seen, s3));
 
     // 5. Run until a loop stops (it shouldn't) or someone presses Ctrl+C / docker stop.
     tokio::select! {
@@ -114,6 +125,7 @@ async fn main() -> Result<()> {
         r = fence => error!(?r, "fence loop stopped"),
         r = cleanup => error!(?r, "cleanup loop stopped"),
         r = sync => error!(?r, "sync loop stopped"),
+        r = backups => error!(?r, "backup loop stopped"),
         r = self_fence => error!(?r, "self-fence loop stopped"),
         _ = shutdown_signal() => info!("shutting down"),
     }

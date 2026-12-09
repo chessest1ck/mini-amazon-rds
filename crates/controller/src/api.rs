@@ -7,6 +7,8 @@
 //! - GET    /clusters                           -> 200 [ClusterView]
 //! - GET    /clusters/{name}                    -> 200 ClusterView | 404
 //! - DELETE /clusters/{name}                    -> 202 ClusterView | 404
+//! - POST   /clusters/{name}/backups            -> 202 {requested_at} | 404 | 409
+//! - GET    /clusters/{name}/backups            -> 200 [{name, finish_time}] | 404
 
 use axum::{
     Json, Router,
@@ -15,7 +17,11 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use common::{ClusterPhase, ClusterSpec, ReplicationMode, RestoreSource, valid_cluster_id};
+use chrono::Utc;
+use common::{
+    BackupInfo, BackupRequest, ClusterPhase, ClusterSpec, ReplicationMode, RestoreSource,
+    valid_cluster_id,
+};
 use etcd_client::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -36,6 +42,10 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/clusters", post(create_cluster).get(list_clusters))
         .route("/clusters/{name}", get(get_cluster).delete(delete_cluster))
+        .route(
+            "/clusters/{name}/backups",
+            post(request_backup).get(list_backups),
+        )
         .with_state(state)
 }
 
@@ -45,6 +55,8 @@ pub struct CreateClusterRequest {
     pub replicas: u32,
     /// `async` when left out.
     pub mode: Option<ReplicationMode>,
+    /// Create the cluster from another cluster's backups.
+    pub restore: Option<RestoreSource>,
 }
 
 /// Response shape for one cluster. Field names match the create request.
@@ -137,11 +149,19 @@ fn new_spec(req: &CreateClusterRequest) -> Result<ClusterSpec, ApiError> {
             "sync mode needs at least 1 replica".to_string(),
         ));
     }
+    if let Some(src) = &req.restore {
+        check_name(&src.from_cluster)?;
+        if src.from_cluster == req.name {
+            return Err(ApiError::BadRequest(
+                "a cluster cannot be restored from itself".to_string(),
+            ));
+        }
+    }
     Ok(ClusterSpec {
         id: req.name.clone(),
         replicas: req.replicas,
         mode,
-        restore: None,
+        restore: req.restore.clone(),
         deleting: false,
     })
 }
@@ -203,6 +223,33 @@ async fn delete_cluster(
     }
 }
 
+async fn request_backup(
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Response, ApiError> {
+    check_name(&name)?;
+    let Some(rec) = store::get_cluster(&st.etcd, &name).await? else {
+        return Err(ApiError::NotFound);
+    };
+    if rec.spec.deleting {
+        return Err(ApiError::Conflict(format!("cluster {name:?} is being deleted")));
+    }
+    let request = BackupRequest { requested_at: Utc::now() };
+    store::put_backup_request(&st.etcd, &name, &request).await?;
+    Ok((StatusCode::ACCEPTED, Json(request)).into_response())
+}
+
+async fn list_backups(
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Vec<BackupInfo>>, ApiError> {
+    check_name(&name)?;
+    if store::get_cluster(&st.etcd, &name).await?.is_none() {
+        return Err(ApiError::NotFound);
+    }
+    Ok(Json(store::list_backups(&st.etcd, &name).await?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,5 +284,25 @@ mod tests {
     fn unknown_mode_does_not_parse() {
         let body = json!({"name": "orders", "replicas": 2, "mode": "quorum"});
         assert!(serde_json::from_value::<CreateClusterRequest>(body).is_err());
+    }
+
+    #[test]
+    fn restore_source_is_stored_in_the_spec() {
+        let body = json!({"name": "copy", "replicas": 1,
+            "restore": {"from_cluster": "orders", "target_time": "2026-12-09T10:00:00Z"}});
+        let spec = new_spec(&request(body)).unwrap();
+        let src = spec.restore.unwrap();
+        assert_eq!(src.from_cluster, "orders");
+        assert!(src.target_time.is_some());
+        let body = json!({"name": "copy", "replicas": 1, "restore": {"from_cluster": "orders"}});
+        assert_eq!(new_spec(&request(body)).unwrap().restore.unwrap().target_time, None);
+    }
+
+    #[test]
+    fn restore_from_itself_or_a_bad_name_is_rejected() {
+        for from in ["copy", "Bad_Name"] {
+            let body = json!({"name": "copy", "replicas": 1, "restore": {"from_cluster": from}});
+            assert!(matches!(new_spec(&request(body)), Err(ApiError::BadRequest(_))), "{from}");
+        }
     }
 }

@@ -127,9 +127,14 @@ fn wakes_loop(resp: &WatchResponse) -> bool {
         .any(|kv| kv.key_str().is_ok_and(is_wake_key))
 }
 
-/// True for any cluster key except a status report.
+/// True for any cluster key except a status report or a backup key: neither changes what
+/// the controller has to decide.
 fn is_wake_key(key: &str) -> bool {
-    keys::cluster_of(key).is_some_and(|c| !key.starts_with(&keys::status_prefix(c)))
+    keys::cluster_of(key).is_some_and(|c| {
+        !key.starts_with(&keys::status_prefix(c))
+            && key != keys::backups(c)
+            && key != keys::backup_request(c)
+    })
 }
 
 async fn open_watch(client: &Client) -> Option<WatchStream> {
@@ -441,6 +446,8 @@ mod tests {
         assert!(!is_wake_key(&keys::status("orders", "orders-0")));
         assert!(is_wake_key(&keys::spec("orders")));
         assert!(is_wake_key(&keys::topology("orders")));
+        assert!(!is_wake_key(&keys::backups("orders")));
+        assert!(!is_wake_key(&keys::backup_request("orders")));
         // A cluster that happens to be called "status" still wakes the loop.
         assert!(is_wake_key(&keys::spec("status")));
     }

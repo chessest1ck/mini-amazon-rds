@@ -1299,6 +1299,7 @@ dependencies = [
  "common",
  "etcd-client",
  "futures-util",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",
@@ -1323,6 +1324,7 @@ name = "minirds-controller"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "chrono",
  "common",
  "etcd-client",
  "serde",

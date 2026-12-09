@@ -8,7 +8,8 @@
 use std::time::Duration;
 
 use anyhow::{Result, bail};
-use common::{AgentCommand, CommandAction, HostId, Role, keys};
+use chrono::SecondsFormat;
+use common::{AgentCommand, CommandAction, HostId, Role, backup_prefix, keys};
 use etcd_client::{Client, GetOptions, WatchOptions};
 use tracing::{info, warn};
 
@@ -36,16 +37,63 @@ pub fn role_env(role: Role) -> Option<&'static str> {
     }
 }
 
+/// The S3 (MinIO) settings the agent passes on to every container it creates,
+/// so WAL-G can archive and restore. Read once from the agent's own environment.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct S3Env {
+    pub access_key_id: Option<String>,
+    pub secret_access_key: Option<String>,
+    pub endpoint: Option<String>,
+}
+
+impl S3Env {
+    pub fn from_env() -> S3Env {
+        let get = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        S3Env {
+            access_key_id: get("AWS_ACCESS_KEY_ID"),
+            secret_access_key: get("AWS_SECRET_ACCESS_KEY"),
+            endpoint: get("AWS_ENDPOINT"),
+        }
+    }
+
+    /// The variables that are set, in container-environment form.
+    fn vars(&self) -> Vec<(String, String)> {
+        [
+            ("AWS_ACCESS_KEY_ID", &self.access_key_id),
+            ("AWS_SECRET_ACCESS_KEY", &self.secret_access_key),
+            ("AWS_ENDPOINT", &self.endpoint),
+        ]
+        .into_iter()
+        .filter_map(|(k, v)| v.as_ref().map(|v| (k.to_string(), v.clone())))
+        .collect()
+    }
+}
+
 /// Turn a command into a step. Pure (no Docker, no etcd), so it is easy to test.
-pub fn plan_command(host: &HostId, cmd: &AgentCommand) -> Result<Step> {
+pub fn plan_command(host: &HostId, cmd: &AgentCommand, s3: &S3Env) -> Result<Step> {
     match &cmd.action {
         CommandAction::Stop => Ok(Step::Stop),
         CommandAction::Destroy => Ok(Step::Destroy),
-        CommandAction::Run { role, upstream, .. } => {
-            let Some(role_env) = role_env(*role) else {
+        CommandAction::Run { role, upstream, restore, .. } => {
+            let Some(mut role_env) = role_env(*role) else {
                 bail!("{}: cannot run with role {role:?}", cmd.instance);
             };
-            let mut env = Vec::new();
+            let mut env = vec![("WALG_S3_PREFIX".to_string(), backup_prefix(&cmd.cluster))];
+            env.extend(s3.vars());
+            match (role, restore) {
+                (Role::Primary, Some(r)) => {
+                    role_env = "restore";
+                    env.push(("MINIRDS_RESTORE_PREFIX".to_string(), r.prefix.clone()));
+                    if let Some(t) = r.target_time {
+                        env.push((
+                            "MINIRDS_RESTORE_TARGET".to_string(),
+                            t.to_rfc3339_opts(SecondsFormat::AutoSi, true),
+                        ));
+                    }
+                }
+                (_, Some(_)) => bail!("{}: only a primary can be restored", cmd.instance),
+                (_, None) => {}
+            }
             match (role, upstream) {
                 (Role::Replica, Some(up)) => env.push(("MINIRDS_UPSTREAM".to_string(), up.clone())),
                 (Role::Replica, None) => bail!("{}: a replica needs an upstream", cmd.instance),
@@ -140,6 +188,7 @@ pub async fn run_command_loop(
     rt: Runtime,
     host: HostId,
     epoch_seen: EpochSeen,
+    s3: S3Env,
 ) {
     let mut tick = tokio::time::interval(RESYNC_EVERY);
     loop {
@@ -159,7 +208,7 @@ pub async fn run_command_loop(
             }
         };
         loop {
-            apply_all(&mut client, &rt, &host, &epoch_seen).await;
+            apply_all(&mut client, &rt, &host, &epoch_seen, &s3).await;
             tokio::select! {
                 _ = tick.tick() => {}
                 change = changes.message() => match change {
@@ -176,7 +225,13 @@ pub async fn run_command_loop(
 
 /// One round: read every command for this host and apply it.
 /// A failing command is logged; the others still run.
-async fn apply_all(client: &mut Client, rt: &Runtime, host: &HostId, epoch_seen: &EpochSeen) {
+async fn apply_all(
+    client: &mut Client,
+    rt: &Runtime,
+    host: &HostId,
+    epoch_seen: &EpochSeen,
+    s3: &S3Env,
+) {
     let commands = match list_commands(client, host).await {
         Ok(c) => c,
         Err(e) => {
@@ -185,7 +240,7 @@ async fn apply_all(client: &mut Client, rt: &Runtime, host: &HostId, epoch_seen:
         }
     };
     for cmd in commands {
-        let result = match plan_command(host, &cmd) {
+        let result = match plan_command(host, &cmd, s3) {
             Ok(step) => apply_step(client, rt, &cmd, &step, epoch_seen).await,
             Err(e) => Err(e),
         };
@@ -198,7 +253,7 @@ async fn apply_all(client: &mut Client, rt: &Runtime, host: &HostId, epoch_seen:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use common::ReplicationMode;
+    use common::{ReplicationMode, RestoreFrom};
 
     fn cmd(action: CommandAction) -> AgentCommand {
         AgentCommand {
@@ -214,54 +269,126 @@ mod tests {
             role,
             upstream: upstream.map(String::from),
             mode: ReplicationMode::Async,
+            restore: None,
         }
+    }
+
+    fn s3() -> S3Env {
+        S3Env {
+            access_key_id: Some("key".into()),
+            secret_access_key: Some("secret".into()),
+            endpoint: Some("http://minio:9000".into()),
+        }
+    }
+
+    fn run_restore(role: Role, restore: RestoreFrom) -> CommandAction {
+        CommandAction::Run {
+            role,
+            upstream: None,
+            mode: ReplicationMode::Async,
+            restore: Some(restore),
+        }
+    }
+
+    fn env_of(step: Step) -> Vec<(String, String)> {
+        let Step::Run(spec) = step else { panic!("expected Run, got {step:?}") };
+        spec.env
+    }
+
+    fn get<'a>(env: &'a [(String, String)], k: &str) -> Option<&'a str> {
+        env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn every_run_gets_the_wal_g_prefix_and_s3_settings() {
+        let env = env_of(plan_command(&"h".into(), &cmd(run(Role::Primary, None)), &s3()).unwrap());
+        assert_eq!(get(&env, "WALG_S3_PREFIX"), Some("s3://minirds-backups/orders"));
+        assert_eq!(get(&env, "AWS_ACCESS_KEY_ID"), Some("key"));
+        assert_eq!(get(&env, "AWS_SECRET_ACCESS_KEY"), Some("secret"));
+        assert_eq!(get(&env, "AWS_ENDPOINT"), Some("http://minio:9000"));
+        let env = env_of(plan_command(&"h".into(), &cmd(run(Role::Replica, Some("orders-0"))), &s3()).unwrap());
+        assert_eq!(get(&env, "WALG_S3_PREFIX"), Some("s3://minirds-backups/orders"));
+    }
+
+    #[test]
+    fn unset_s3_settings_are_not_passed() {
+        let env = env_of(plan_command(&"h".into(), &cmd(run(Role::Primary, None)), &S3Env::default()).unwrap());
+        assert_eq!(env.len(), 1);
+        assert!(get(&env, "AWS_ENDPOINT").is_none());
+    }
+
+    #[test]
+    fn restoring_primary_uses_restore_role_and_target() {
+        let target: chrono::DateTime<chrono::Utc> = "2026-12-09T10:00:00Z".parse().unwrap();
+        let restore = RestoreFrom { prefix: "s3://minirds-backups/src".into(), target_time: Some(target) };
+        let step = plan_command(&"h".into(), &cmd(run_restore(Role::Primary, restore)), &s3()).unwrap();
+        let Step::Run(spec) = step else { panic!("expected Run") };
+        assert_eq!(spec.role_env, "restore");
+        assert_eq!(get(&spec.env, "MINIRDS_RESTORE_PREFIX"), Some("s3://minirds-backups/src"));
+        assert_eq!(get(&spec.env, "MINIRDS_RESTORE_TARGET"), Some("2026-12-09T10:00:00Z"));
+        // It still archives into its own prefix.
+        assert_eq!(get(&spec.env, "WALG_S3_PREFIX"), Some("s3://minirds-backups/orders"));
+    }
+
+    #[test]
+    fn restore_without_target_sets_no_target() {
+        let restore = RestoreFrom { prefix: "s3://minirds-backups/src".into(), target_time: None };
+        let env = env_of(plan_command(&"h".into(), &cmd(run_restore(Role::Primary, restore)), &s3()).unwrap());
+        assert!(get(&env, "MINIRDS_RESTORE_TARGET").is_none());
+    }
+
+    #[test]
+    fn restore_on_a_replica_is_an_error() {
+        let restore = RestoreFrom { prefix: "s3://minirds-backups/src".into(), target_time: None };
+        let mut action = run_restore(Role::Replica, restore);
+        if let CommandAction::Run { upstream, .. } = &mut action {
+            *upstream = Some("orders-0".into());
+        }
+        assert!(plan_command(&"h".into(), &cmd(action), &s3()).is_err());
     }
 
     #[test]
     fn replica_run_sets_upstream() {
         let step =
-            plan_command(&"host2".into(), &cmd(run(Role::Replica, Some("orders-0")))).unwrap();
+            plan_command(&"host2".into(), &cmd(run(Role::Replica, Some("orders-0"))), &s3()).unwrap();
         let Step::Run(spec) = step else {
             panic!("expected Run, got {step:?}")
         };
         assert_eq!(spec.role_env, "replica");
         assert_eq!(spec.host, "host2");
         assert_eq!(spec.cluster, "orders");
-        assert_eq!(
-            spec.env,
-            vec![("MINIRDS_UPSTREAM".to_string(), "orders-0".to_string())]
-        );
+        assert_eq!(get(&spec.env, "MINIRDS_UPSTREAM"), Some("orders-0"));
     }
 
     #[test]
     fn primary_run_has_no_upstream() {
-        let step = plan_command(&"host1".into(), &cmd(run(Role::Primary, None))).unwrap();
+        let step = plan_command(&"host1".into(), &cmd(run(Role::Primary, None)), &s3()).unwrap();
         let Step::Run(spec) = step else {
             panic!("expected Run, got {step:?}")
         };
         assert_eq!(spec.role_env, "primary");
-        assert!(spec.env.is_empty());
+        assert!(get(&spec.env, "MINIRDS_UPSTREAM").is_none());
     }
 
     #[test]
     fn replica_without_upstream_is_rejected() {
-        assert!(plan_command(&"h".into(), &cmd(run(Role::Replica, None))).is_err());
+        assert!(plan_command(&"h".into(), &cmd(run(Role::Replica, None)), &s3()).is_err());
     }
 
     #[test]
     fn cannot_run_as_fenced_or_unknown() {
-        assert!(plan_command(&"h".into(), &cmd(run(Role::Fenced, None))).is_err());
-        assert!(plan_command(&"h".into(), &cmd(run(Role::Unknown, None))).is_err());
+        assert!(plan_command(&"h".into(), &cmd(run(Role::Fenced, None)), &s3()).is_err());
+        assert!(plan_command(&"h".into(), &cmd(run(Role::Unknown, None)), &s3()).is_err());
     }
 
     #[test]
     fn stop_and_destroy() {
         assert_eq!(
-            plan_command(&"h".into(), &cmd(CommandAction::Stop)).unwrap(),
+            plan_command(&"h".into(), &cmd(CommandAction::Stop), &s3()).unwrap(),
             Step::Stop
         );
         assert_eq!(
-            plan_command(&"h".into(), &cmd(CommandAction::Destroy)).unwrap(),
+            plan_command(&"h".into(), &cmd(CommandAction::Destroy), &s3()).unwrap(),
             Step::Destroy
         );
     }

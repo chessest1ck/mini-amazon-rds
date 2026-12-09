@@ -5,7 +5,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use common::{AgentCommand, ClusterPhase, ClusterSpec, HostInfo, InstanceStatus, Topology, keys};
+use common::{
+    AgentCommand, BackupInfo, BackupRequest, ClusterPhase, ClusterSpec, HostInfo, InstanceStatus,
+    Topology, keys,
+};
 use etcd_client::{Client, Compare, CompareOp, GetOptions, KeyValue, Txn, TxnOp, TxnOpResponse};
 
 use crate::leader::Leadership;
@@ -180,6 +183,29 @@ pub async fn list_instance_status(
         .iter()
         .map(|kv| serde_json::from_slice::<InstanceStatus>(kv.value()).map_err(StoreError::from))
         .collect()
+}
+
+/// The backups the primary's agent has listed for a cluster, newest last.
+/// Empty when the agent has not written any yet.
+pub async fn list_backups(client: &Client, name: &str) -> Result<Vec<BackupInfo>, StoreError> {
+    let mut kv = client.kv_client();
+    let resp = kv.get(keys::backups(name), None).await?;
+    match resp.kvs().first() {
+        Some(item) => Ok(serde_json::from_slice(item.value())?),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Ask the primary's agent for a backup now.
+pub async fn put_backup_request(
+    client: &Client,
+    name: &str,
+    request: &BackupRequest,
+) -> Result<(), StoreError> {
+    let mut kv = client.kv_client();
+    kv.put(keys::backup_request(name), serde_json::to_vec(request)?, None)
+        .await?;
+    Ok(())
 }
 
 /// Read a cluster's topology together with its `mod_revision`. The revision guards the

@@ -392,6 +392,47 @@ the old one leaves `members` and its host's command key holds `Destroy`, that th
 deleted once the old instance's status key is gone, and that after a failover the retired old
 primary is replaced and the cluster is back to three members with `/primary` on the new primary.
 
+## Backups and restore
+
+Backups are base backups plus a WAL archive, made by WAL-G into the MinIO bucket
+`minirds-backups`, under one prefix per cluster: `s3://minirds-backups/{cluster}`. The controller
+never talks to S3. Everything goes through etcd, like the rest of the system.
+
+- Every instance gets `WALG_S3_PREFIX` for its cluster, and the MinIO settings the agent itself
+  has (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_ENDPOINT`), so WAL archiving works.
+- The agent next to a healthy primary runs `wal-g backup-push` when the cluster has no backup yet,
+  when someone asked for one, and every `MINIRDS_BACKUP_INTERVAL_SECS` (default 3600). After each
+  backup it stores the list at `/minirds/clusters/{c}/backups` (JSON, newest last).
+- `POST /clusters/{name}/backups` writes `/minirds/clusters/{c}/backup_request` and returns 202
+  `{"requested_at": ...}`. The agent backs up as soon as it sees a request newer than its newest
+  backup. 404 for an unknown cluster, 409 while it is being deleted.
+- `GET /clusters/{name}/backups` returns `[{"name": ..., "finish_time": ...}]` (empty when there
+  is none yet), 404 for an unknown cluster.
+- `POST /clusters` accepts `"restore": {"from_cluster": "src", "target_time": "2026-12-09T10:00:00Z"}`.
+  `target_time` is optional (the latest state is restored). `from_cluster` must be a valid cluster
+  name and not the cluster itself (400).
+
+While a restored cluster is `creating`, its primary command carries the restore source and the
+agent starts the container with `MINIRDS_ROLE=restore`. Replicas get no command until the primary
+reports `primary`, that is, until Postgres has replayed the archive and promoted itself (the agent
+does not promote it earlier). After that the cluster follows the normal path, and the restore
+source is dropped from the command.
+
+Known limits:
+
+- No retention and no backup deletion. Reusing a deleted cluster's name reuses its S3 prefix and
+  mixes its WAL archive with the old one. Don't do that if the old backups still matter.
+- A restore from a cluster with no backups never becomes available (the restore container exits).
+  The API cannot check S3 up front.
+- A `target_time` later than the newest archived WAL never becomes available either: Postgres stops
+  with `recovery ended before configured recovery target was reached`. WAL is archived when a
+  segment fills or `archive_timeout` (10 s) passes **with new writes**, so on an idle source the
+  last few seconds may not be in MinIO yet. Pick a time before the last write that was archived,
+  or run `select pg_switch_wal()` on the source first. Delete the stuck cluster; deleting works.
+- CLI commands `backup`, `backups` and `restore` are on branch `cli-backups` (stacked on `cli`).
+
+Try it end to end (needs the stack up): `bash scripts/test_backup_restore.sh`.
+
 ## Not in this step
 
-Restore, rebuild, workflows, and the proxy's writer endpoint.
+Rebuild, workflows, and the proxy's writer endpoint.
