@@ -6,7 +6,10 @@
 //! would stay on the primary forever, and the primary would keep piling up
 //! WAL for a reader that never comes back. So on `Destroy` the agent drops it.
 
-use common::{InstanceId, Topology, pg};
+use anyhow::Result;
+use common::{AgentCommand, InstanceId, Topology, instance_addr, keys, pg};
+use etcd_client::Client;
+use tracing::info;
 
 /// Which slot to drop, and on which primary, when `instance` is destroyed.
 /// Pure (no I/O), so it is easy to test.
@@ -24,6 +27,24 @@ pub fn slot_to_drop(topo: Option<&Topology>, instance: &InstanceId) -> Option<(I
         return None;
     }
     Some((primary.clone(), pg::slot_name(instance)))
+}
+
+/// Drop the slot of a destroyed replica on its cluster's primary, if there is
+/// one to drop. Returns an error when the primary can't be reached, so the
+/// caller keeps the status key and tries again on the next pass (2 s later).
+pub async fn drop_removed_slot(client: &mut Client, cmd: &AgentCommand) -> Result<()> {
+    let resp = client.get(keys::topology(&cmd.cluster), None).await?;
+    let topo = match resp.kvs().first() {
+        Some(kv) => Some(serde_json::from_slice::<Topology>(kv.value())?),
+        None => None,
+    };
+    let Some((primary, slot)) = slot_to_drop(topo.as_ref(), &cmd.instance) else {
+        return Ok(());
+    };
+    let c = pg::connect(&instance_addr(&primary)).await?;
+    pg::drop_slot(&c, &cmd.instance).await?;
+    info!(instance = %cmd.instance, %primary, %slot, "dropped the removed replica's slot");
+    Ok(())
 }
 
 #[cfg(test)]
