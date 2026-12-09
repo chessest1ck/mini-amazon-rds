@@ -252,6 +252,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "etcd-client",
  "serde",
  "serde_json",
  "tokio",
@@ -1099,7 +1100,12 @@ dependencies = [
 name = "minirds-proxy"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "chrono",
  "common",
+ "etcd-client",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
