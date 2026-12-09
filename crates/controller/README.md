@@ -54,6 +54,8 @@ curl -s -X POST $B/clusters -H 'content-type: application/json' \
 
 curl -s $B/clusters               # list (200)
 curl -s $B/clusters/orders        # one cluster (200), or 404
+curl -s -X PATCH $B/clusters/orders -H 'content-type: application/json' \
+  -d '{"replicas":3}'             # scale (202); see Scaling
 curl -s -X DELETE $B/clusters/orders   # soft delete (202); idempotent
 ```
 
@@ -391,6 +393,27 @@ replica's host lease is revoked the topology gets a new member `orders-3` on the
 the old one leaves `members` and its host's command key holds `Destroy`, that the `Destroy` is
 deleted once the old instance's status key is gone, and that after a failover the retired old
 primary is replaced and the cluster is back to three members with `/primary` on the new primary.
+
+## Scaling
+
+`PATCH /clusters/{name}` with `{"replicas": N}` changes the spec and returns 202 with the
+cluster. `N` follows the create rules: 0 to 4, and a sync cluster needs at least 1 (400).
+404 for an unknown cluster. 409 while the cluster is being deleted or is still `creating`
+("wait until available"). The same `N` as now returns 202 and writes nothing. The write is
+compare-and-swap on the spec and topology revisions, so a concurrent change gives 409 ("retry").
+
+The reconciler does the work, one membership change per pass (`scale_step` in `plan.rs`), only
+in a pass where the cluster is `available`, the primary has not failed and no member was
+replaced. The wanted size is `replicas + 1` members.
+
+- **Up:** one new member (next ordinal) on the lowest-named live host that has no member of this
+  cluster. It then gets `Run Replica` like any member, and joins `sync_names` in a sync cluster.
+  With no free host nothing changes and the controller warns on every pass: `scale: no free host to add a member`.
+- **Down:** one non-primary member is removed per pass: a retired one first, otherwise the highest
+  ordinal. It leaves `members` (and `sync_names`) and gets a `Destroy`, exactly like a replaced
+  member. The primary is never removed.
+
+Try it end to end (needs the stack up): `bash scripts/test_scale.sh`.
 
 ## Backups and restore
 

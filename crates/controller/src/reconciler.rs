@@ -21,7 +21,7 @@ use tracing::{info, warn};
 
 use crate::detect::{self, FailureTracker, MemberReport, PgProbe};
 use crate::leader::Leadership;
-use crate::plan::{FailoverEvent, ReplaceEvent, ReplaceReason};
+use crate::plan::{FailoverEvent, ReplaceEvent, ReplaceReason, ScaleEvent};
 use crate::replace::ReplaceTracker;
 use crate::stuck::{self, FailoverClock};
 use crate::{plan, store};
@@ -323,6 +323,9 @@ async fn reconcile_all(
         if let Some(ReplaceEvent::NoHost { old }) = &plan.replace {
             warn!(cluster = %id, %old, "replace: no host to replace {old}");
         }
+        if let Some(ScaleEvent::NoHost { want, have }) = &plan.scale {
+            warn!(cluster = %id, want, have, "scale: no free host to add a member");
+        }
         if plan.no_standby {
             warn!(
                 cluster = %id,
@@ -347,6 +350,7 @@ async fn reconcile_all(
                 );
                 log_failover(&id, plan.failover.as_ref());
                 log_replace(&id, plan.replace.as_ref());
+                log_scale(&id, plan.scale.as_ref());
             }
             // The topology changed after we read it, or we are no longer the leader. The
             // next tick plans again from fresh data, or does nothing if we are a follower.
@@ -409,6 +413,19 @@ fn log_replace(cluster: &str, event: Option<&ReplaceEvent>) {
             ReplaceReason::Unhealthy => "its host or database has been gone too long",
         };
         info!(cluster, %old, %new, %host, why, "replace: replacing a member; the old one is destroyed");
+    }
+}
+
+/// Log a scaling step once it has been written.
+fn log_scale(cluster: &str, event: Option<&ScaleEvent>) {
+    match event {
+        Some(ScaleEvent::Added { instance, host }) => {
+            info!(cluster, %instance, %host, "scale: adding a replica");
+        }
+        Some(ScaleEvent::Removed { instance, host }) => {
+            info!(cluster, %instance, %host, "scale: removing a replica; it is destroyed");
+        }
+        Some(ScaleEvent::NoHost { .. }) | None => {}
     }
 }
 
