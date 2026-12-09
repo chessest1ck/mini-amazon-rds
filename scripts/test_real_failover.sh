@@ -2,8 +2,9 @@
 # Real failover, end to end: the primary's whole host dies (agent + Postgres),
 # and the controller and the agents must recover on their own.
 #
-# Needs the controller's failover (feat/controller-failure) and the agent's
-# promote/repoint (agent-repoint) in the same build. Run from the repo root:
+# When the dead host comes back, the controller replaces the old primary: it
+# destroys it and starts a new member ($C-3) that copies from the new primary.
+# Run from the repo root:
 #   bash scripts/test_real_failover.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -43,6 +44,11 @@ promoted() { [ "$(sql "$N" "SELECT pg_is_in_recovery()")" = f ]; }
 streams_from_new() { sql "$N" "SELECT application_name || ':' || state FROM pg_stat_replication" | grep -q "^$R:streaming$"; }
 copied() { [ "$(sql "$R" "SELECT string_agg(x, ',' ORDER BY x) FROM t")" = "after,before" ]; }
 has_first_row() { [ "$(sql "$1" "SELECT count(*) FROM t")" = 1 ]; }
+old_is_gone() { [ -z "$(docker ps -aq --filter "name=^$P\$")" ]; }
+old_status_gone() { [ -z "$(etcdctl get "/minirds/clusters/$C/status/$P" --print-value-only)" ]; }
+new_is_member() { topology | grep -q "\"instance\":\"$NEW\"" && ! topology | grep -q "\"instance\":\"$P\""; }
+new_streams() { sql "$N" "SELECT application_name || ':' || state FROM pg_stat_replication" | grep -q "^$NEW:streaming$"; }
+new_copied() { [ "$(sql "$NEW" "SELECT string_agg(x, ',' ORDER BY x) FROM t")" = "after,before" ]; }
 writer_key_moved() { [ "$(etcdctl get "/minirds/clusters/$C/primary" --print-value-only)" = "$N" ]; }
 
 echo "== setup"
@@ -91,9 +97,15 @@ ok "$N kept 'before', and $R has both rows"
 
 echo "== $HP comes back"
 docker start "$HP" >/dev/null
-sleep 15
-[ "$(docker inspect -f '{{.State.Running}}' "$P")" = false ] || fail "old primary $P was started again"
-ok "old primary $P stays stopped"
+NEW="$C-3"
+wait_until 60 new_is_member || fail "the controller did not replace $P with $NEW"
+ok "controller replaced old primary $P with $NEW"
+wait_until 60 old_is_gone || fail "old primary $P was not destroyed"
+wait_until 30 old_status_gone || fail "the status key of $P is still there"
+ok "old primary $P is destroyed and its status key is gone"
+wait_until 90 new_streams || fail "$NEW does not stream from $N"
+wait_until 30 new_copied || fail "$NEW does not have both rows"
+ok "$NEW streams from $N and has both rows"
 
 echo "== cleanup"
 curl -s -X DELETE "$API/clusters/$C" >/dev/null
