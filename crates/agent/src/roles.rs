@@ -29,8 +29,18 @@ pub enum RoleFix {
 
 /// Compare the command with what Postgres reports. Pure, so it is easy to test.
 /// `following` is the host in the replica's current `primary_conninfo`.
-pub fn role_fix(want: Role, want_upstream: Option<&str>, in_recovery: bool, following: Option<&str>) -> RoleFix {
+/// `restoring` is true when the command carries a restore source: the instance is
+/// then replaying archived WAL and promotes itself when it reaches its target, so
+/// it must not be promoted early (that would cut a point-in-time recovery short).
+pub fn role_fix(
+    want: Role,
+    want_upstream: Option<&str>,
+    in_recovery: bool,
+    following: Option<&str>,
+    restoring: bool,
+) -> RoleFix {
     match (want, in_recovery) {
+        (Role::Primary, true) if restoring => RoleFix::Nothing,
         (Role::Primary, true) => RoleFix::Promote,
         (Role::Replica, false) => RoleFix::NeedsRebuild,
         (Role::Replica, true) => match want_upstream {
@@ -55,7 +65,7 @@ pub fn conninfo_host(conninfo: &str) -> Option<&str> {
 /// Make Postgres match a `Run` command: promote it or repoint it if needed.
 /// Safe to call every pass: when nothing differs, it only asks two questions.
 pub async fn fix_role(cmd: &AgentCommand) -> Result<()> {
-    let CommandAction::Run { role, upstream, .. } = &cmd.action else {
+    let CommandAction::Run { role, upstream, restore, .. } = &cmd.action else {
         return Ok(());
     };
     // Postgres may still be starting up; we'll look again on the next pass.
@@ -68,7 +78,7 @@ pub async fn fix_role(cmd: &AgentCommand) -> Result<()> {
     } else {
         String::new()
     };
-    match role_fix(*role, upstream.as_deref(), in_recovery, conninfo_host(&conninfo)) {
+    match role_fix(*role, upstream.as_deref(), in_recovery, conninfo_host(&conninfo), restore.is_some()) {
         RoleFix::Nothing => {}
         RoleFix::Promote => {
             warn!(instance = %cmd.instance, epoch = cmd.epoch, "controller named me primary, promoting");
@@ -111,22 +121,28 @@ mod tests {
 
     #[test]
     fn promote_a_copy_named_primary() {
-        assert_eq!(role_fix(Role::Primary, None, true, Some("orders-0")), RoleFix::Promote);
-        assert_eq!(role_fix(Role::Primary, None, false, None), RoleFix::Nothing);
+        assert_eq!(role_fix(Role::Primary, None, true, Some("orders-0"), false), RoleFix::Promote);
+        assert_eq!(role_fix(Role::Primary, None, false, None, false), RoleFix::Nothing);
+    }
+
+    #[test]
+    fn a_restoring_primary_is_left_to_promote_itself() {
+        assert_eq!(role_fix(Role::Primary, None, true, None, true), RoleFix::Nothing);
+        assert_eq!(role_fix(Role::Primary, None, false, None, true), RoleFix::Nothing);
     }
 
     #[test]
     fn repoint_a_copy_following_the_old_primary() {
         assert_eq!(
-            role_fix(Role::Replica, Some("orders-1"), true, Some("orders-0")),
+            role_fix(Role::Replica, Some("orders-1"), true, Some("orders-0"), false),
             RoleFix::Repoint { upstream: "orders-1".into() }
         );
-        assert_eq!(role_fix(Role::Replica, Some("orders-1"), true, Some("orders-1")), RoleFix::Nothing);
+        assert_eq!(role_fix(Role::Replica, Some("orders-1"), true, Some("orders-1"), false), RoleFix::Nothing);
     }
 
     #[test]
     fn a_primary_told_to_be_a_copy_needs_a_rebuild() {
-        assert_eq!(role_fix(Role::Replica, Some("orders-1"), false, None), RoleFix::NeedsRebuild);
+        assert_eq!(role_fix(Role::Replica, Some("orders-1"), false, None, false), RoleFix::NeedsRebuild);
     }
 
     #[test]

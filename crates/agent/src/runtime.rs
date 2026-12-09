@@ -135,6 +135,16 @@ impl Runtime {
     /// `docker exec`: run a command inside the container.
     /// Returns (exit code, what it printed on stdout).
     pub async fn exec(&self, i: &InstanceId, cmd: &[&str]) -> Result<(i64, String)> {
+        self.exec_as(i, None, cmd).await
+    }
+
+    /// `docker exec -u {user}`.
+    pub async fn exec_as(
+        &self,
+        i: &InstanceId,
+        user: Option<&str>,
+        cmd: &[&str],
+    ) -> Result<(i64, String)> {
         let created = self
             .docker
             .create_exec(
@@ -143,6 +153,7 @@ impl Runtime {
                     cmd: Some(cmd.iter().map(|s| s.to_string()).collect()),
                     attach_stdout: Some(true),
                     attach_stderr: Some(true),
+                    user: user.map(String::from),
                     ..Default::default()
                 },
             )
