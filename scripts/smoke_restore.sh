@@ -2,8 +2,8 @@
 # Restore-mode smoke test (needs MinIO running on the minirds network).
 set -euo pipefail
 
-IMAGE="${IMAGE:-minirds/postgres:17}"
-NET=minirds
+LABEL="RESTORE SMOKE"
+. "$(dirname "$0")/smoke_lib.sh"
 PREFIX="s3://minirds-backups/rsmoke"
 MC=/opt/bitnami/minio-client/bin/mc
 MINIO_IMAGE=bitnamilegacy/minio:2025.7.23-debian-12-r5
@@ -15,44 +15,15 @@ clean_prefix() {
     >/dev/null 2>&1 || true
 }
 cleanup() {
-  local c
-  for c in "${ALL[@]}"; do
-    docker rm -fv "$c" >/dev/null 2>&1 || true
-    docker volume rm -f "${c}-data" >/dev/null 2>&1 || true
-  done
+  rm_pg "${ALL[@]}"
   clean_prefix
 }
 trap cleanup EXIT
 cleanup
 
-fail() { echo "RESTORE SMOKE FAIL: $*" >&2; exit 1; }
-q() { docker exec -u postgres -e PGPASSWORD=postgres "$1" psql -h 127.0.0.1 -U postgres -d postgres -Atq -c "$2"; }
-
-run_pg() { # run_pg <name> <role> [extra args]
-  local name=$1 role=$2; shift 2
-  docker run -d --name "$name" --network "$NET" -v "${name}-data:/var/lib/postgresql/data" \
-    -e POSTGRES_PASSWORD=postgres -e MINIRDS_ROLE="$role" -e MINIRDS_INSTANCE="$name" \
-    -e AWS_ACCESS_KEY_ID=minioadmin -e AWS_SECRET_ACCESS_KEY=minioadmin \
-    -e AWS_ENDPOINT=http://minio:9000 -e AWS_S3_FORCE_PATH_STYLE=true -e AWS_REGION=us-east-1 \
-    "$@" "$IMAGE" >/dev/null
-}
-wait_eq() { # wait_eq <container> <sql> <expected> <desc> [tries]
-  local i got=""
-  for i in $(seq 1 "${5:-90}"); do
-    if [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" != true ]; then
-      docker logs "$1" >&2 || true; fail "$1 exited ($4)"
-    fi
-    got=$(q "$1" "$2" 2>/dev/null || true)
-    [ "$got" = "$3" ] && return 0
-    sleep 1
-  done
-  docker logs "$1" >&2 || true
-  fail "$4: expected '$3', got '$got'"
-}
-
 echo "== source primary rsmoke-1"
 run_pg rsmoke-1 primary -e WALG_S3_PREFIX="$PREFIX"
-wait_eq rsmoke-1 "select 1" 1 "rsmoke-1 ready"
+wait_ready rsmoke-1
 q rsmoke-1 "create table t(v text)" >/dev/null
 q rsmoke-1 "insert into t values ('A')" >/dev/null
 docker exec -u postgres rsmoke-1 wal-g backup-push /var/lib/postgresql/data >/dev/null 2>&1 \
@@ -63,8 +34,9 @@ T_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 T_OFF=$(TZ=Etc/GMT-7 date +%Y-%m-%dT%H:%M:%S+07:00)
 sleep 2
 q rsmoke-1 "insert into t values ('B')" >/dev/null
+wal=$(q rsmoke-1 "select pg_walfile_name(pg_current_wal_lsn())")
 q rsmoke-1 "select pg_switch_wal()" >/dev/null
-sleep 15
+wait_eq rsmoke-1 "select coalesce(last_archived_wal >= '$wal', false) from pg_stat_archiver" t "$wal archived"
 echo "target(UTC)=$T_UTC target(+07:00)=$T_OFF"
 
 echo "== restore to target (non-UTC offset)"

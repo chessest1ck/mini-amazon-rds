@@ -3,15 +3,15 @@
 //! Rule: no byte may reach a backend that is not the primary of the epoch last
 //! read from etcd. So the proxy
 //!   * re-lists etcd on every watch event and every second,
-//!   * publishes per cluster the recorded `(epoch, primary)` and whether `route` approves it,
+//!   * publishes per cluster the recorded `(epoch, primary)` and whether `routable` approves it,
 //!   * admits only routable ids, drops an open connection only when its id
 //!     changes, and re-checks after dialing, before forwarding,
 //!   * fails closed (publishes CLOSED everywhere) when no list has succeeded
 //!     for `stale_after`, measured from the start of the last good list.
 
-use crate::routing::{Route, route};
+use crate::routing::routable;
 use anyhow::{Context, Result};
-use common::keys::CLUSTERS_PREFIX;
+use common::keys::{CLUSTERS_PREFIX, ClusterKey, parse_cluster_key};
 use common::store::Store;
 use common::{ClusterId, InstanceId, InstanceStatus, Topology};
 use std::collections::{HashMap, HashSet};
@@ -51,7 +51,7 @@ impl Published {
     const CLOSED: Published = Published { id: None, routable: false };
 }
 
-type Senders = HashMap<ClusterId, Arc<watch::Sender<Published>>>;
+type Senders = HashMap<ClusterId, watch::Sender<Published>>;
 
 struct Shared {
     /// Start of the last successful list; `None` until the first one.
@@ -78,12 +78,9 @@ fn lock(m: &Mutex<Shared>) -> std::sync::MutexGuard<'_, Shared> {
 
 fn set(tx: &watch::Sender<Published>, v: Published) {
     tx.send_if_modified(|cur| {
-        if *cur == v {
-            false
-        } else {
-            *cur = v;
-            true
-        }
+        let changed = *cur != v;
+        *cur = v;
+        changed
     });
 }
 
@@ -107,10 +104,8 @@ struct Parsed {
 fn parse(kvs: Vec<(String, Vec<u8>)>) -> Parsed {
     let mut out = Parsed::default();
     for (key, val) in kvs {
-        let Some(rest) = key.strip_prefix(CLUSTERS_PREFIX) else { continue };
-        let parts: Vec<&str> = rest.split('/').collect();
-        match parts.as_slice() {
-            [c, "topology"] => match serde_json::from_slice::<Topology>(&val) {
+        match parse_cluster_key(&key) {
+            Some(ClusterKey::Topology(c)) => match serde_json::from_slice::<Topology>(&val) {
                 Ok(t) => {
                     out.topos.insert(c.to_string(), t);
                 }
@@ -119,7 +114,7 @@ fn parse(kvs: Vec<(String, Vec<u8>)>) -> Parsed {
                     out.bad_topo.insert(c.to_string());
                 }
             },
-            [c, "status", i] => match serde_json::from_slice::<InstanceStatus>(&val) {
+            Some(ClusterKey::Status(c, i)) => match serde_json::from_slice::<InstanceStatus>(&val) {
                 Ok(s) => {
                     out.statuses.entry(c.to_string()).or_default().insert(i.to_string(), s);
                 }
@@ -138,7 +133,7 @@ fn decide(topo: &Topology, statuses: Option<&HashMap<InstanceId, InstanceStatus>
     let st = statuses.and_then(|m| m.get(primary));
     Published {
         id: Some((topo.epoch, primary.clone())),
-        routable: matches!(route(topo, st), Route::To(..)),
+        routable: routable(topo, st),
     }
 }
 
@@ -158,7 +153,7 @@ impl State {
                 let tx = sh
                     .senders
                     .entry(c.clone())
-                    .or_insert_with(|| Arc::new(watch::channel(Published::CLOSED).0));
+                    .or_insert_with(|| watch::channel(Published::CLOSED).0);
                 tx.subscribe()
             };
             if self.listeners.get(c).is_some_and(|l| l.port != topo.writer_port) {
@@ -190,23 +185,19 @@ impl State {
                 set(tx, v);
             }
         }
-        let gone: Vec<ClusterId> = sh
-            .senders
-            .keys()
-            .filter(|c| !p.topos.contains_key(*c))
-            .cloned()
-            .collect();
-        for c in gone {
-            if p.bad_topo.contains(&c) {
-                // Keep the listener, refuse until the topology is readable again.
-                if let Some(tx) = sh.senders.get(&c) {
-                    set(tx, Published::CLOSED);
-                }
-            } else if let Some(tx) = sh.senders.remove(&c) {
-                set(&tx, Published::CLOSED);
-                self.listeners.remove(&c);
+        let listeners = &mut self.listeners;
+        sh.senders.retain(|c, tx| {
+            if p.topos.contains_key(c) {
+                return true;
             }
-        }
+            set(tx, Published::CLOSED);
+            // Unreadable topology: keep the listener, refuse until it is readable again.
+            let keep = p.bad_topo.contains(c);
+            if !keep {
+                listeners.remove(c);
+            }
+            keep
+        });
     }
 
     async fn bind(
@@ -293,7 +284,12 @@ async fn refresh(store: &Store) -> Result<(Parsed, Instant)> {
 
 async fn next_event(rx: &mut Option<tokio::sync::mpsc::Receiver<()>>) -> Option<()> {
     match rx {
-        Some(r) => r.recv().await,
+        Some(r) => {
+            let ev = r.recv().await;
+            // The next list covers every event already queued.
+            while r.try_recv().is_ok() {}
+            ev
+        }
         None => std::future::pending().await,
     }
 }

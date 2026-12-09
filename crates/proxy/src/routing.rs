@@ -1,25 +1,14 @@
 //! Pure routing decision: may a client be sent to this cluster's primary?
 
-use common::{InstanceStatus, Role, Topology, instance_addr};
+use common::{InstanceStatus, Role, Topology};
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum Route {
-    /// Backend address and the epoch it was approved for.
-    To(String, u64),
-    Refuse,
-}
-
-/// Route only to the recorded primary, and only if its own agent reports that
-/// it is primary in the current epoch. Everything else is refused.
-pub fn route(topo: &Topology, primary_status: Option<&InstanceStatus>) -> Route {
+/// True only if the topology records a primary and that primary's own agent
+/// reports that it is primary in the current epoch.
+pub fn routable(topo: &Topology, primary_status: Option<&InstanceStatus>) -> bool {
     let (Some(p), Some(st)) = (&topo.primary, primary_status) else {
-        return Route::Refuse;
+        return false;
     };
-    if st.instance == *p && st.role == Role::Primary && st.epoch_seen == topo.epoch {
-        Route::To(instance_addr(p), topo.epoch)
-    } else {
-        Route::Refuse
-    }
+    st.instance == *p && st.role == Role::Primary && st.epoch_seen == topo.epoch
 }
 
 #[cfg(test)]
@@ -57,34 +46,31 @@ mod tests {
     #[test]
     fn routes_to_current_primary() {
         let st = status("orders-1", Role::Primary, 4);
-        assert_eq!(
-            route(&topo(Some("orders-1"), 4), Some(&st)),
-            Route::To("orders-1:5432".into(), 4)
-        );
+        assert!(routable(&topo(Some("orders-1"), 4), Some(&st)));
     }
 
     #[test]
     fn refuses_when_primary_none() {
         let st = status("orders-1", Role::Primary, 4);
-        assert_eq!(route(&topo(None, 4), Some(&st)), Route::Refuse);
+        assert!(!routable(&topo(None, 4), Some(&st)));
     }
 
     #[test]
     fn refuses_when_primary_epoch_stale() {
         let st = status("orders-1", Role::Primary, 3);
-        assert_eq!(route(&topo(Some("orders-1"), 4), Some(&st)), Route::Refuse);
+        assert!(!routable(&topo(Some("orders-1"), 4), Some(&st)));
     }
 
     #[test]
     fn refuses_when_status_missing() {
-        assert_eq!(route(&topo(Some("orders-1"), 4), None), Route::Refuse);
+        assert!(!routable(&topo(Some("orders-1"), 4), None));
     }
 
     #[test]
     fn refuses_when_role_not_primary() {
         for role in [Role::Replica, Role::Fenced, Role::Stopped, Role::Unknown] {
             let st = status("orders-1", role, 4);
-            assert_eq!(route(&topo(Some("orders-1"), 4), Some(&st)), Route::Refuse, "{role:?}");
+            assert!(!routable(&topo(Some("orders-1"), 4), Some(&st)), "{role:?}");
         }
     }
 }

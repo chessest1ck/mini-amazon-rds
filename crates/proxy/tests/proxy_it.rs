@@ -2,7 +2,7 @@
 //! The proxy lists every cluster under /minirds/clusters/, so tests run one at a time.
 
 use common::keys;
-use common::store::Store;
+use common::store::{Store, endpoints_from_env};
 use common::{ClusterPhase, InstanceId, InstanceStatus, Role, Topology};
 use minirds_proxy::server::{ProxyConfig, run};
 use std::collections::HashMap;
@@ -16,7 +16,7 @@ use tokio::task::JoinHandle;
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn etcd_ep() -> String {
-    std::env::var("MINIRDS_ETCD").unwrap_or_else(|_| "http://127.0.0.1:2379".into())
+    endpoints_from_env().remove(0) // one endpoint: the relay test forwards to it
 }
 
 async fn store_at(ep: &str) -> Store {

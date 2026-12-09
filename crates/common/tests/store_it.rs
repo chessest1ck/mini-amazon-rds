@@ -1,4 +1,4 @@
-use common::store::Store;
+use common::store::{Store, endpoints_from_env};
 use common::{ClusterSpec, ReplicationMode};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -6,12 +6,7 @@ use std::time::Duration;
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 async fn store() -> Store {
-    let eps: Vec<String> = std::env::var("MINIRDS_ETCD")
-        .unwrap_or_else(|_| "http://127.0.0.1:2379".into())
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .collect();
-    Store::connect(&eps).await.expect("connect etcd")
+    Store::connect(&endpoints_from_env()).await.expect("connect etcd")
 }
 
 fn prefix() -> String {
@@ -147,7 +142,7 @@ async fn list_raw_returns_non_json_values() {
     let s = store().await;
     let p = prefix();
     s.put(&format!("{p}good"), &spec(1), None).await.unwrap();
-    let mut c = etcd_client::Client::connect(["http://127.0.0.1:2379"], None).await.unwrap();
+    let mut c = etcd_client::Client::connect(endpoints_from_env(), None).await.unwrap();
     c.put(format!("{p}bad"), "not {json", None).await.unwrap();
     assert!(s.list::<serde_json::Value>(&p).await.is_err());
     let raw = s.list_raw(&p).await.unwrap();
