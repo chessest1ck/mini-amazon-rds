@@ -126,10 +126,13 @@ pub fn plan(
 
     if spec.deleting {
         next.phase = ClusterPhase::Deleting;
-        // Done when every member is stopped, or its host is gone. A cluster with no
-        // members is also done.
+        // Done when every member is stopped, its host is gone, or it never reported a
+        // status (it never started, e.g. a replica held back during a restore; if a container
+        // does exist, the agent's cleanup removes it as a leftover of a deleted cluster).
+        // A cluster with no members is also done.
         let all_stopped = next.members.iter().all(|m| {
-            !live_hosts.contains(m.host.as_str()) || member_role(statuses, m) == Some(Role::Stopped)
+            !live_hosts.contains(m.host.as_str())
+                || matches!(member_role(statuses, m), None | Some(Role::Stopped))
         });
         if all_stopped {
             cluster_removed = true;
@@ -1095,6 +1098,43 @@ mod tests {
             assert!(p.delete_keys.contains(key), "{key}");
         }
         assert!(p.changed);
+    }
+
+    #[test]
+    fn deleting_counts_a_member_that_never_reported_as_done() {
+        // A restore whose primary never promoted: a replica was held back and never started.
+        let first = placed();
+        let live = [host("h1"), host("h2"), host("h3")];
+        let statuses = vec![
+            status("orders-0", "h1", "stopped", 1, None),
+            status("orders-1", "h2", "stopped", 1, None),
+        ];
+        let p = plan(
+            &spec(2, true),
+            &first.topology,
+            &statuses,
+            &live,
+            &first.commands,
+        );
+        assert!(p.delete_keys.contains(&keys::spec("orders")));
+    }
+
+    #[test]
+    fn deleting_waits_for_a_member_that_is_still_running() {
+        let first = placed();
+        let live = [host("h1"), host("h2"), host("h3")];
+        let statuses = vec![
+            status("orders-0", "h1", "stopped", 1, None),
+            status("orders-1", "h2", "replica", 1, Some("orders-0")),
+        ];
+        let p = plan(
+            &spec(2, true),
+            &first.topology,
+            &statuses,
+            &live,
+            &first.commands,
+        );
+        assert!(!p.delete_keys.contains(&keys::spec("orders")));
     }
 
     #[test]
