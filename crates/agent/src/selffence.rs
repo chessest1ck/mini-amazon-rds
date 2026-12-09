@@ -82,7 +82,8 @@ pub async fn find_locked_primaries(rt: &Runtime, host: &HostId) -> Result<HashSe
 /// Check every second, forever.
 /// `fenced` is shared with the status loop (reports "fenced") and the fence
 /// loop (skips what is already locked). `self_fenced` is only ours: the
-/// instances *this* loop locked, the only ones it may unlock again.
+/// instances *this* loop locked, the only ones it may unlock again. It starts
+/// as `already_locked`: what find_locked_primaries found at startup.
 pub async fn run_self_fence_loop(
     mut client: Client,
     rt: Runtime,
@@ -90,8 +91,9 @@ pub async fn run_self_fence_loop(
     last_renewed: LastRenewed,
     epoch_seen: EpochSeen,
     fenced: Fenced,
+    already_locked: HashSet<InstanceId>,
 ) {
-    let mut self_fenced: HashSet<InstanceId> = HashSet::new();
+    let mut self_fenced: HashSet<InstanceId> = already_locked;
     let mut tick = tokio::time::interval(CHECK_EVERY);
     loop {
         tick.tick().await;
