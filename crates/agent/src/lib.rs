@@ -8,5 +8,6 @@ pub mod pgconf;
 pub mod roles;
 pub mod runtime;
 pub mod selffence;
+pub mod slots;
 pub mod status;
 pub mod sync;
